@@ -88,6 +88,58 @@ pub fn validate_index_name(name: &str) -> Result<(), DynamoDbError> {
     Ok(())
 }
 
+/// The longest name, in UTF-8 bytes, of a key attribute, an attribute definition or a
+/// projected (`NonKeyAttributes`) attribute.
+pub const MAX_KEY_ATTRIBUTE_NAME_BYTES: usize = 255;
+
+/// Validate the name of a key attribute, an attribute definition or a projected attribute:
+/// 1–255 bytes of UTF-8 (the API model's `KeySchemaAttributeName` / `NonKeyAttributeName`).
+///
+/// # Errors
+///
+/// Returns `ValidationException`, worded as `DynamoDB` words it, for an empty name or one
+/// longer than 255 bytes.
+pub fn validate_key_attribute_name(name: &str) -> Result<(), DynamoDbError> {
+    if name.is_empty() || name.len() > MAX_KEY_ATTRIBUTE_NAME_BYTES {
+        return Err(DynamoDbError::ValidationException(
+            "Names of key attributes and attributes projected into an index must be between 1 and 255 characters, inclusive"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The names of a `CreateTable` request's attribute definitions and of every key schema
+/// (table, global and local indexes), checked before the index names, as `DynamoDB` does.
+fn validate_key_attribute_names(input: &CreateTableInput) -> Result<(), DynamoDbError> {
+    let gsi_keys = input
+        .global_secondary_indexes
+        .iter()
+        .flatten()
+        .flat_map(|g| &g.key_schema);
+    let lsi_keys = input
+        .local_secondary_indexes
+        .iter()
+        .flatten()
+        .flat_map(|l| &l.key_schema);
+    for name in input
+        .attribute_definitions
+        .iter()
+        .map(|a| a.attribute_name.as_str())
+        .chain(
+            input
+                .key_schema
+                .iter()
+                .chain(gsi_keys)
+                .chain(lsi_keys)
+                .map(|k| k.attribute_name.as_str()),
+        )
+    {
+        validate_key_attribute_name(name)?;
+    }
+    Ok(())
+}
+
 /// Validate a `CreateTable` request.
 ///
 /// When `allow_multipart_table_keys` is `true`, base tables may have up to 4 HASH
@@ -98,6 +150,7 @@ pub fn validate_create_table(
     limits: &LimitsConfig,
 ) -> Result<(), DynamoDbError> {
     validate_table_name(&input.table_name, limits)?;
+    validate_key_attribute_names(input)?;
     validate_key_schema(input, limits.allow_multipart_table_keys)?;
     validate_gsi_key_schemas(input)?;
     validate_lsi_key_schemas(input)?;
@@ -536,6 +589,9 @@ fn validate_index_projections(input: &CreateTableInput) -> Result<(), DynamoDbEr
             return Err(DynamoDbError::ValidationException(format!(
                 "One or more parameter values were invalid: {message}"
             )));
+        }
+        for name in projection.non_key_attributes.iter().flatten() {
+            validate_key_attribute_name(name)?;
         }
         Ok(())
     }
@@ -2198,6 +2254,106 @@ mod tests {
             table_class: None,
             on_demand_throughput: None,
         }
+    }
+
+    const NAME_LIMIT: &str = "Names of key attributes and attributes projected into an index must be between 1 and 255 characters, inclusive";
+
+    fn name_fault(input: &CreateTableInput) -> Option<String> {
+        match validate_create_table(input, &LimitsConfig::default()) {
+            Err(DynamoDbError::ValidationException(m)) => Some(m),
+            Err(e) => panic!("unexpected {e:?}"),
+            Ok(()) => None,
+        }
+    }
+
+    fn hash_table(pk: &str) -> CreateTableInput {
+        base_input(
+            vec![make_ks(pk, KeyType::Hash)],
+            vec![make_ad(pk, ScalarAttributeType::S)],
+        )
+    }
+
+    #[test]
+    fn key_attribute_names_are_one_to_255_bytes() {
+        assert_eq!(name_fault(&hash_table(&"k".repeat(255))), None);
+        for bad in [
+            "k".repeat(256),
+            String::new(),
+            "é".repeat(128),
+            "é".repeat(255),
+        ] {
+            assert_eq!(
+                name_fault(&hash_table(&bad)).as_deref(),
+                Some(NAME_LIMIT),
+                "{} bytes",
+                bad.len()
+            );
+        }
+        let mut range = base_input(
+            vec![
+                make_ks("pk", KeyType::Hash),
+                make_ks(&"r".repeat(256), KeyType::Range),
+            ],
+            vec![
+                make_ad("pk", ScalarAttributeType::S),
+                make_ad(&"r".repeat(256), ScalarAttributeType::N),
+            ],
+        );
+        assert_eq!(name_fault(&range).as_deref(), Some(NAME_LIMIT));
+        // An unused definition is named before the definitions are matched to the keys.
+        range.key_schema.pop();
+        assert_eq!(name_fault(&range).as_deref(), Some(NAME_LIMIT));
+    }
+
+    fn gsi(name: &str, hash: &str, projection: Projection) -> GsiInput {
+        GsiInput {
+            index_name: name.to_owned(),
+            key_schema: vec![make_ks(hash, KeyType::Hash)],
+            projection,
+            provisioned_throughput: None,
+        }
+    }
+
+    fn include(attrs: &[&str]) -> Projection {
+        Projection {
+            projection_type: ProjectionType::Include,
+            non_key_attributes: Some(attrs.iter().map(|a| (*a).to_owned()).collect()),
+        }
+    }
+
+    #[test]
+    fn index_key_and_projected_names_are_one_to_255_bytes() {
+        let long = "g".repeat(256);
+        let mut input = hash_table("pk");
+        input
+            .attribute_definitions
+            .push(make_ad(&long, ScalarAttributeType::S));
+        input.global_secondary_indexes = Some(vec![gsi(
+            "gix",
+            &long,
+            Projection {
+                projection_type: ProjectionType::All,
+                non_key_attributes: None,
+            },
+        )]);
+        assert_eq!(name_fault(&input).as_deref(), Some(NAME_LIMIT));
+        // Key names come before the index name.
+        input.global_secondary_indexes.as_mut().unwrap()[0].index_name = "gi".to_owned();
+        assert_eq!(name_fault(&input).as_deref(), Some(NAME_LIMIT));
+
+        let mut input = hash_table("pk");
+        input
+            .attribute_definitions
+            .push(make_ad("g", ScalarAttributeType::S));
+        input.global_secondary_indexes = Some(vec![gsi("gix", "g", include(&[&"n".repeat(255)]))]);
+        assert_eq!(name_fault(&input), None);
+        for bad in ["n".repeat(256), String::new()] {
+            input.global_secondary_indexes = Some(vec![gsi("gix", "g", include(&[&bad]))]);
+            assert_eq!(name_fault(&input).as_deref(), Some(NAME_LIMIT));
+        }
+        // Projected names come after the index name.
+        input.global_secondary_indexes = Some(vec![gsi("gi", "g", include(&[&"n".repeat(256)]))]);
+        assert!(name_fault(&input).unwrap().contains("'indexName'"));
     }
 
     /// Helper: a minimal well-formed vector index specification for these tests.

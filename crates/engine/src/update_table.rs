@@ -162,7 +162,20 @@ pub async fn handle_update_table(
             }
             // M3: Validate index names the same way CreateTable does.
             if let Some(create) = &update.create {
+                // Key and definition names before the index name, as CreateTable.
+                for name in input
+                    .attribute_definitions
+                    .iter()
+                    .flatten()
+                    .map(|a| a.attribute_name.as_str())
+                    .chain(create.key_schema.iter().map(|k| k.attribute_name.as_str()))
+                {
+                    extenddb_core::validation::validate_key_attribute_name(name)?;
+                }
                 extenddb_core::validation::validate_index_name(&create.index_name)?;
+                for name in create.projection.non_key_attributes.iter().flatten() {
+                    extenddb_core::validation::validate_key_attribute_name(name)?;
+                }
                 if create.key_schema.is_empty() {
                     return Err(DynamoDbError::ValidationException(
                         "One or more parameter values were invalid: KeySchema must not be empty for GSI creation".to_owned(),
