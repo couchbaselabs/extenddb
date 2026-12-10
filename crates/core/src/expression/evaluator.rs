@@ -54,28 +54,11 @@ pub fn evaluate_condition(
             let lo = resolve_to_value(low, item, maps)?;
             let hi = resolve_to_value(high, item, maps)?;
             // DynamoDB validates bounds when both are literal placeholders
-            if matches!(low.as_ref(), Expr::Placeholder(_))
-                && matches!(high.as_ref(), Expr::Placeholder(_))
-                && let (Some(l), Some(h)) = (lo.as_deref(), hi.as_deref())
-            {
-                let l_type = attribute_type_code(l);
-                let h_type = attribute_type_code(h);
-                if l_type != h_type {
-                    return Err(DynamoDbError::ValidationException(format!(
-                        "Invalid ConditionExpression: The BETWEEN operator requires same data type for lower and upper bounds; lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
-                        format_attribute_value(l),
-                        format_attribute_value(h)
-                    )));
-                }
-                let lpn = placeholder_numeric(low, maps);
-                let hpn = placeholder_numeric(high, maps);
-                if compare_values(l, h, CompareOp::Gt, lpn, hpn) {
-                    return Err(DynamoDbError::ValidationException(format!(
-                        "Invalid ConditionExpression: The BETWEEN operator requires upper bound to be greater than or equal to lower bound; lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
-                        format_attribute_value(l),
-                        format_attribute_value(h)
-                    )));
-                }
+            // (`validate_condition_operands` also checks them before evaluation).
+            if let Some(fault) = between_bounds_fault(low, high, maps) {
+                return Err(DynamoDbError::ValidationException(format!(
+                    "Invalid ConditionExpression: {fault}"
+                )));
             }
             match (&val, &lo, &hi) {
                 (Some(v), Some(l), Some(h)) => {
@@ -294,25 +277,7 @@ fn evaluate_function(
             }
             if args[0] == args[1] {
                 let operand_str = match &args[0] {
-                    Expr::Path(p) => {
-                        let parts: Vec<String> = p
-                            .iter()
-                            .map(|e| match e {
-                                PathElement::Attribute(a) => {
-                                    if let Some(ref_name) = a.strip_prefix('#') {
-                                        maps.names
-                                            .get(ref_name)
-                                            .cloned()
-                                            .unwrap_or_else(|| a.clone())
-                                    } else {
-                                        a.clone()
-                                    }
-                                }
-                                PathElement::Index(i) => format!("[{i}]"),
-                            })
-                            .collect();
-                        format!("[{}]", parts.join("."))
-                    }
+                    Expr::Path(p) => printed_path(p, maps),
                     _ => String::new(),
                 };
                 return Err(DynamoDbError::ValidationException(format!(
@@ -385,6 +350,56 @@ fn format_attribute_value(val: &AttributeValue) -> String {
         AttributeValue::B(_) => "B:<binary>".to_owned(),
         _ => format!("{}:<value>", attribute_type_code(val)),
     }
+}
+
+/// The fault of two BETWEEN bounds that are both `:value` placeholders, without
+/// the expression prefix: bounds of two types, then a lower bound above the
+/// upper bound. `None` when either bound is not a placeholder with a value, or
+/// the bounds are fine.
+pub(crate) fn between_bounds_fault(
+    low: &Expr,
+    high: &Expr,
+    maps: &ExpressionMaps,
+) -> Option<String> {
+    let (Expr::Placeholder(lp), Expr::Placeholder(hp)) = (low, high) else {
+        return None;
+    };
+    let (l, h) = (maps.values.get(lp)?, maps.values.get(hp)?);
+    let fault = if attribute_type_code(l) != attribute_type_code(h) {
+        "The BETWEEN operator requires same data type for lower and upper bounds"
+    } else if compare_values(
+        l,
+        h,
+        CompareOp::Gt,
+        placeholder_numeric(low, maps),
+        placeholder_numeric(high, maps),
+    ) {
+        "The BETWEEN operator requires upper bound to be greater than or equal to lower bound"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{fault}; lower bound operand: AttributeValue: {{{}}}, upper bound operand: AttributeValue: {{{}}}",
+        format_attribute_value(l),
+        format_attribute_value(h)
+    ))
+}
+
+/// A document path as DynamoDB prints an operand in its messages: each `#name`
+/// resolved, elements joined with `.`, indexes written `[n]`, all in brackets
+/// (`[a.b]`, `[l.[0]]`).
+pub(crate) fn printed_path(path: &[PathElement], maps: &ExpressionMaps) -> String {
+    let parts: Vec<String> = path
+        .iter()
+        .map(|e| match e {
+            PathElement::Attribute(a) => a
+                .strip_prefix('#')
+                .and_then(|n| maps.names.get(n).cloned())
+                .unwrap_or_else(|| a.clone()),
+            PathElement::Index(i) => format!("[{i}]"),
+        })
+        .collect();
+    format!("[{}]", parts.join("."))
 }
 
 /// Check if a container contains an operand.

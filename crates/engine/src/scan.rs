@@ -449,9 +449,17 @@ pub async fn handle_scan(
         extenddb_core::expression::validate_begins_with_operands(f, &combined_maps).map_err(
             |e| crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter),
         )?;
-        extenddb_core::expression::validate_ordering_operand_types(f, &combined_maps).map_err(
-            |e| crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter),
-        )?;
+        extenddb_core::expression::validate_condition_operands(f, &combined_maps).map_err(|e| {
+            crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter)
+        })?;
+    }
+
+    // A filter or projection path into a key attribute of the table or of any
+    // of its indexes.
+    {
+        let mut paths = crate::expression_helpers::condition_paths(filter.as_ref());
+        paths.extend(projection.iter().flatten().map(Vec::as_slice));
+        crate::expression_helpers::reject_paths_into_keys(&key_info, paths, &combined_maps)?;
     }
 
     // Determine which key schema to use for LastEvaluatedKey extraction.

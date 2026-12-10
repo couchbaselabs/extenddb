@@ -133,6 +133,11 @@ pub async fn handle_delete_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    crate::expression_helpers::reject_paths_into_keys(
+        &key_info,
+        crate::expression_helpers::condition_paths(condition.as_ref()),
+        &maps,
+    )?;
 
     let return_old = input.return_values == ReturnValues::AllOld;
 

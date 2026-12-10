@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
-use extenddb_core::expression::Projection;
+use extenddb_core::expression::{ExpressionMaps, PathElement, Projection};
 use extenddb_core::types::{BatchGetItemInput, BatchGetItemOutput, Item, item_size_bytes};
 use extenddb_core::validation::{validate_batch_key_only, validate_key_sizes};
 
@@ -69,6 +69,8 @@ pub async fn handle_batch_get_item(
     // any existence lookup (Amazon DynamoDB validates the whole request first).
     // Compiled projections are reused below; per-key schema check stays in the loop.
     let mut table_projections: HashMap<String, Option<Projection>> = HashMap::new();
+    // A table's projection paths and their names, checked once its key info is read.
+    let mut table_paths: HashMap<String, (Vec<Vec<PathElement>>, ExpressionMaps)> = HashMap::new();
     for (table_name, ka) in &input.request_items {
         extenddb_core::expression::validate_expression_param_usage(
             ka.expression_attribute_names.as_ref(),
@@ -148,6 +150,27 @@ pub async fn handle_batch_get_item(
         }
 
         table_projections.insert(table_name.clone(), projection);
+        if let Some(paths) = parsed_projection {
+            table_paths.insert(table_name.clone(), (paths, maps));
+        }
+    }
+
+    // Every table's key info, and a projection path into a key attribute of
+    // any table refused, before anything is read.
+    let mut tables = Vec::with_capacity(input.request_items.len());
+    for (table_name, ka) in &input.request_items {
+        let key_info = ctx
+            .table_key_info_uncached(table_name)
+            .await
+            .map_err(storage_err_to_dynamo)?;
+        if let Some((paths, maps)) = table_paths.get(table_name) {
+            crate::expression_helpers::reject_paths_into_keys(
+                &key_info,
+                paths.iter().map(Vec::as_slice),
+                maps,
+            )?;
+        }
+        tables.push((table_name, ka, key_info));
     }
 
     let mut responses: HashMap<String, Vec<Item>> = HashMap::new();
@@ -156,12 +179,7 @@ pub async fn handle_batch_get_item(
     let mut returned_count: u64 = 0;
     let mut per_table_rcu: HashMap<String, f64> = HashMap::new();
 
-    for (table_name, ka) in &input.request_items {
-        let key_info = ctx
-            .table_key_info_uncached(table_name)
-            .await
-            .map_err(storage_err_to_dynamo)?;
-
+    for &(table_name, ka, ref key_info) in &tables {
         let projection = table_projections.get(table_name).and_then(Option::as_ref);
 
         let mut table_items: Vec<Item> = Vec::new();
@@ -171,7 +189,7 @@ pub async fn handle_batch_get_item(
 
             if let Some(item) = ctx
                 .storage
-                .get_item(&key_info, key)
+                .get_item(key_info, key)
                 .await
                 .map_err(storage_err_to_dynamo)?
             {

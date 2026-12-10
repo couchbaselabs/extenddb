@@ -224,6 +224,16 @@ pub async fn handle_update_item(
         extenddb_core::validation::validate_attribute_values_nesting_depth(values.values())?;
     }
 
+    // A path into a key attribute in the condition or the update, before a
+    // key update is refused; an update target into a table key is left to
+    // that check (`SET pk.y = :v` is a key update).
+    {
+        let keys = extenddb_core::expression::KeyAttributes::of(&key_info);
+        let mut paths = crate::expression_helpers::condition_paths(condition.as_ref());
+        extenddb_core::expression::update_paths(&actions, &keys, &maps, &mut paths);
+        crate::expression_helpers::reject_paths_into_keys(&key_info, paths, &maps)?;
+    }
+
     // Validate that no update action targets a key attribute (REQ-DATA-003)
     validate_no_key_updates(&actions, &key_info, &maps)?;
 

@@ -545,6 +545,121 @@ pub fn validate_ordering_operand_types(
     }
 }
 
+/// The operand rules of a condition or filter that Amazon DynamoDB checks on the
+/// whole tree before evaluating it, so a short-circuited branch, a missing item
+/// and an empty table are refused as well. Per node, after its operands:
+/// - a comparison or BETWEEN with an ordering operator: a literal operand is S,
+///   N or B (see [`validate_ordering_operand_types`]);
+/// - a comparison, BETWEEN, IN, or a two-operand function: the first operand,
+///   when a document path, is not repeated among the other operands
+///   (`a < a`, `a BETWEEN a AND :n`, `a IN (:v, a)`);
+/// - BETWEEN: two literal bounds have the same type, the lower not above the
+///   upper;
+/// - `begins_with`: a literal second operand is S or B (checked first);
+/// - `attribute_type`: a literal type name is one of the ten the service has.
+///
+/// The message carries no expression-kind prefix; the caller adds
+/// `Invalid ConditionExpression:` / `Invalid FilterExpression:`.
+///
+/// # Errors
+///
+/// Returns `ValidationException` for the first rule the expression breaks.
+pub fn validate_condition_operands(
+    expr: &Expr,
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    let invalid = |m: String| Err(DynamoDbError::ValidationException(m));
+    match expr {
+        Expr::Compare { left, op, right } => {
+            if let Some(symbol) = ordering_op_symbol(*op) {
+                reject_non_orderable_literal(left, maps, symbol)?;
+                reject_non_orderable_literal(right, maps, symbol)?;
+            }
+            distinct_first_operand(compare_symbol(*op), left, [right.as_ref()], maps)
+        }
+        Expr::Between { operand, low, high } => {
+            reject_non_orderable_literal(operand, maps, "BETWEEN")?;
+            reject_non_orderable_literal(low, maps, "BETWEEN")?;
+            reject_non_orderable_literal(high, maps, "BETWEEN")?;
+            distinct_first_operand("BETWEEN", operand, [low.as_ref(), high.as_ref()], maps)?;
+            match super::evaluator::between_bounds_fault(low, high, maps) {
+                Some(fault) => invalid(fault),
+                None => Ok(()),
+            }
+        }
+        Expr::In { operand, list } => distinct_first_operand("IN", operand, list, maps),
+        Expr::Function { name, args } => {
+            if name == "begins_with"
+                && let Some(Expr::Placeholder(p)) = args.get(1)
+                && let Some(value) = maps.values.get(p)
+                && !matches!(value, AttributeValue::S(_) | AttributeValue::B(_))
+            {
+                return invalid(format!(
+                    "Incorrect operand type for operator or function; operator or function: begins_with, operand type: {}",
+                    attribute_type_code(value)
+                ));
+            }
+            if args.len() == 2 {
+                distinct_first_operand(name, &args[0], [&args[1]], maps)?;
+            }
+            if name == "attribute_type"
+                && let Some(Expr::Placeholder(p)) = args.get(1)
+                && let Some(AttributeValue::S(type_name)) = maps.values.get(p)
+                && !ATTRIBUTE_TYPE_NAMES.contains(&type_name.as_str())
+            {
+                return invalid(format!(
+                    "Invalid attribute type name found; type: {type_name}, valid types: {{{}}}",
+                    ATTRIBUTE_TYPE_NAMES.join(",")
+                ));
+            }
+            Ok(())
+        }
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            validate_condition_operands(left, maps)?;
+            validate_condition_operands(right, maps)
+        }
+        Expr::Not(inner) => validate_condition_operands(inner, maps),
+        _ => Ok(()),
+    }
+}
+
+/// The type names `attribute_type` accepts, in the order the service lists them.
+const ATTRIBUTE_TYPE_NAMES: [&str; 10] =
+    ["S", "SS", "N", "NS", "B", "BS", "BOOL", "NULL", "L", "M"];
+
+/// The DynamoDB symbol for any comparison operator.
+fn compare_symbol(op: CompareOp) -> &'static str {
+    match op {
+        CompareOp::Eq => "=",
+        CompareOp::Ne => "<>",
+        other => ordering_op_symbol(other).unwrap_or_default(),
+    }
+}
+
+/// Refuse a first operand that is a document path repeated among `rest`, the
+/// other operands of `operator`, comparing paths with each `#name` resolved.
+fn distinct_first_operand<'e>(
+    operator: &str,
+    first: &Expr,
+    rest: impl IntoIterator<Item = &'e Expr>,
+    maps: &ExpressionMaps,
+) -> Result<(), DynamoDbError> {
+    let Expr::Path(first_path) = first else {
+        return Ok(());
+    };
+    let printed = super::evaluator::printed_path(first_path, maps);
+    for other in rest {
+        if let Expr::Path(p) = other
+            && super::evaluator::printed_path(p, maps) == printed
+        {
+            return Err(DynamoDbError::ValidationException(format!(
+                "The first operand must be distinct from the remaining operands for this operator or function; operator: {operator}, first operand: {printed}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The DynamoDB symbol for an ordering operator, or `None` for equality and
 /// inequality (which accept every operand type).
 fn ordering_op_symbol(op: CompareOp) -> Option<&'static str> {
@@ -847,5 +962,174 @@ mod tests {
         let mut out = Vec::new();
         collect_value_placeholders(&expr, &mut out);
         assert!(out.is_empty());
+    }
+
+    // ── validate_condition_operands ─────────────────────────────────────
+
+    /// Maps as the engine builds them: `#` and `:` stripped from the keys.
+    fn maps_of(names: &[(&str, &str)], values: &[(&str, AttributeValue)]) -> ExpressionMaps {
+        ExpressionMaps::new(
+            names
+                .iter()
+                .map(|(k, v)| (k.trim_start_matches('#').to_owned(), (*v).to_owned()))
+                .collect(),
+            values
+                .iter()
+                .map(|(k, v)| (k.trim_start_matches(':').to_owned(), v.clone()))
+                .collect(),
+        )
+    }
+
+    fn operand_fault(input: &str, maps: &ExpressionMaps) -> Option<String> {
+        validate_condition_operands(&parse(input), maps)
+            .err()
+            .map(|e| match e {
+                DynamoDbError::ValidationException(m) => m,
+                other => panic!("unexpected error: {other:?}"),
+            })
+    }
+
+    #[test]
+    fn condition_operands_refuse_a_repeated_first_operand() {
+        let maps = maps_of(&[("#b", "b")], &[(":v", AttributeValue::N("5".into()))]);
+        for (input, operator) in [
+            ("#b < #b", "<"),
+            ("#b = b", "="),
+            ("b <> #b", "<>"),
+            ("#b BETWEEN #b AND :v", "BETWEEN"),
+            ("#b BETWEEN :v AND b", "BETWEEN"),
+            ("#b IN (:v, b)", "IN"),
+            ("begins_with(b, #b)", "begins_with"),
+            ("contains(#b, b)", "contains"),
+            // Under a short-circuit too: the whole tree is checked.
+            ("attribute_exists(a) AND (#b >= #b)", ">="),
+            ("NOT (attribute_exists(a) OR #b = #b)", "="),
+        ] {
+            let m = operand_fault(input, &maps).unwrap_or_else(|| panic!("{input}: accepted"));
+            assert_eq!(
+                m,
+                format!(
+                    "The first operand must be distinct from the remaining operands for this operator or function; operator: {operator}, first operand: [b]"
+                ),
+                "{input}"
+            );
+        }
+        let nested = maps_of(&[("#m", "m")], &[]);
+        assert!(
+            operand_fault("#m.x[1] = m.x[1]", &nested)
+                .unwrap()
+                .ends_with("first operand: [m.x.[1]]")
+        );
+    }
+
+    #[test]
+    fn condition_operands_accept_distinct_operands() {
+        let maps = maps_of(&[("#b", "b")], &[(":v", AttributeValue::N("5".into()))]);
+        for input in [
+            "#b < c",
+            "b.x = b",
+            "b[0] = b[1]",
+            "size(b) = b",
+            ":v = :v",
+            "#b IN (:v, c)",
+            "#b BETWEEN c AND d",
+            "contains(b, :v)",
+        ] {
+            assert_eq!(operand_fault(input, &maps), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn condition_operands_check_between_bounds_before_evaluation() {
+        let n = |v: &str| AttributeValue::N(v.into());
+        let maps = maps_of(
+            &[],
+            &[
+                (":lo", n("5")),
+                (":hi", n("1")),
+                (":s", AttributeValue::S("a".into())),
+            ],
+        );
+        assert_eq!(
+            operand_fault("attribute_exists(z) AND a BETWEEN :lo AND :hi", &maps).as_deref(),
+            Some(
+                "The BETWEEN operator requires upper bound to be greater than or equal to lower bound; lower bound operand: AttributeValue: {N:5}, upper bound operand: AttributeValue: {N:1}"
+            )
+        );
+        assert_eq!(
+            operand_fault("attribute_not_exists(z) OR a BETWEEN :s AND :hi", &maps).as_deref(),
+            Some(
+                "The BETWEEN operator requires same data type for lower and upper bounds; lower bound operand: AttributeValue: {S:a}, upper bound operand: AttributeValue: {N:1}"
+            )
+        );
+        // Numbers compare by value; S and B by their bytes.
+        let ok = maps_of(
+            &[],
+            &[
+                (":a", n("1E2")),
+                (":b", n("100")),
+                (":x", AttributeValue::B(vec![0x12])),
+                (":y", AttributeValue::B(vec![0x61])),
+            ],
+        );
+        assert_eq!(operand_fault("a BETWEEN :a AND :b", &ok), None);
+        assert_eq!(operand_fault("a BETWEEN :x AND :y", &ok), None);
+        assert!(operand_fault("a BETWEEN :y AND :x", &ok).is_some());
+        // A bound that is a path is left to evaluation.
+        assert_eq!(operand_fault("a BETWEEN :lo AND b", &maps), None);
+    }
+
+    #[test]
+    fn condition_operands_check_attribute_type_names_before_evaluation() {
+        let maps = maps_of(
+            &[],
+            &[
+                (":t", AttributeValue::S("X".into())),
+                (":s", AttributeValue::S("SS".into())),
+            ],
+        );
+        assert_eq!(
+            operand_fault("attribute_exists(z) AND attribute_type(a, :t)", &maps).as_deref(),
+            Some(
+                "Invalid attribute type name found; type: X, valid types: {S,SS,N,NS,B,BS,BOOL,NULL,L,M}"
+            )
+        );
+        assert_eq!(operand_fault("attribute_type(a, :s)", &maps), None);
+    }
+
+    #[test]
+    fn condition_operands_check_begins_with_operand_type_before_evaluation() {
+        let maps = maps_of(
+            &[],
+            &[
+                (":m", AttributeValue::M(BTreeMap::new())),
+                (":n", AttributeValue::N("1".into())),
+                (":s", AttributeValue::S("a".into())),
+            ],
+        );
+        for (input, code) in [
+            ("c = :n AND begins_with(a, :m)", "M"),
+            ("attribute_exists(z) AND begins_with(a, :n)", "N"),
+        ] {
+            assert_eq!(
+                operand_fault(input, &maps),
+                Some(format!(
+                    "Incorrect operand type for operator or function; operator or function: begins_with, operand type: {code}"
+                )),
+                "{input}"
+            );
+        }
+        assert_eq!(operand_fault("begins_with(a, :s)", &maps), None);
+    }
+
+    #[test]
+    fn condition_operands_keep_the_ordering_rule() {
+        let maps = maps_with("v", AttributeValue::Bool(true));
+        assert_eq!(
+            operand_fault("attribute_exists(z) AND a < :v", &maps).as_deref(),
+            Some(
+                "Incorrect operand type for operator or function; operator or function: <, operand type: BOOL"
+            )
+        );
     }
 }

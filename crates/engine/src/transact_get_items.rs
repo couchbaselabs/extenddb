@@ -72,7 +72,7 @@ pub async fn handle_transact_get_items(
     // malformed request fails with ValidationException instead of executing the
     // transaction. DynamoDB checks overlap before the unused-name check.
     let mut projections: Vec<Option<Projection>> = Vec::with_capacity(input.transact_items.len());
-    for tgi in &input.transact_items {
+    for (tgi, key_info) in input.transact_items.iter().zip(&key_infos) {
         if let Some(ref proj_str) = tgi.get.projection_expression {
             let maps = build_expression_maps(tgi.get.expression_attribute_names.as_ref(), None);
             let projection =
@@ -95,6 +95,11 @@ pub async fn handle_transact_get_items(
                 &[],
                 &extra_names,
                 &HashSet::new(),
+            )?;
+            crate::expression_helpers::reject_paths_into_keys(
+                key_info,
+                projection.iter().map(Vec::as_slice),
+                &maps,
             )?;
             projections.push(Some(compiled));
         } else {

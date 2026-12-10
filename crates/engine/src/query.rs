@@ -466,14 +466,35 @@ pub async fn handle_query(
         extenddb_core::expression::validate_begins_with_operands(f, &combined_maps).map_err(
             |e| crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter),
         )?;
-        extenddb_core::expression::validate_ordering_operand_types(f, &combined_maps).map_err(
-            |e| crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter),
-        )?;
+        extenddb_core::expression::validate_condition_operands(f, &combined_maps).map_err(|e| {
+            crate::expression_helpers::prefix_expression_error(e, ExpressionKind::Filter)
+        })?;
+    }
+
+    // A filter or projection path into a key attribute of the table or of any
+    // of its indexes.
+    {
+        let mut paths = crate::expression_helpers::condition_paths(filter.as_ref());
+        paths.extend(projection.iter().flatten().map(Vec::as_slice));
+        crate::expression_helpers::reject_paths_into_keys(&key_info, paths, &combined_maps)?;
     }
 
     // Validate ExclusiveStartKey matches the key schema
     if let Some(ref start_key) = input.exclusive_start_key {
         validate_query_exclusive_start_key(start_key, &key_info, index_info.as_ref())?;
+    }
+
+    // A FilterExpression may not name a key attribute of the schema queried
+    // (the legacy QueryFilter has its own wording).
+    if input.filter_expression.is_some()
+        && let Some(ref f) = filter
+        && let Some(m) = extenddb_core::expression::filter_key_fault(
+            f,
+            &query_key_info.key_schema,
+            &combined_maps,
+        )
+    {
+        return Err(DynamoDbError::ValidationException(m));
     }
 
     // Determine which key schema to use for LastEvaluatedKey extraction.

@@ -168,6 +168,11 @@ pub async fn handle_put_item(
         &key_info.key_schema,
         &key_info.attribute_definitions,
     )?;
+    crate::expression_helpers::reject_paths_into_keys(
+        &key_info,
+        crate::expression_helpers::condition_paths(condition.as_ref()),
+        &maps,
+    )?;
 
     // The nesting-depth limit applies to every ExpressionAttributeValue on the
     // single-item write paths, condition-only placeholders included: measured

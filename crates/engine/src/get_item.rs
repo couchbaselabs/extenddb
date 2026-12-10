@@ -97,6 +97,7 @@ pub async fn handle_get_item(
 
     // Parse and validate the projection once, before existence and before the
     // item fetch, so validation runs whether or not the table or item exists.
+    let mut projection_paths = None;
     let projection = match effective_projection {
         Some(ref proj_str) => {
             let parsed = crate::expression_helpers::parse_projection_expr(proj_str, &ctx.limits)?;
@@ -115,6 +116,7 @@ pub async fn handle_get_item(
                     &parsed,
                 )?;
             }
+            projection_paths = Some((parsed, maps));
             Some(compiled)
         }
         None => None,
@@ -124,6 +126,15 @@ pub async fn handle_get_item(
         .table_key_info(&input.table_name)
         .await
         .map_err(storage_err_to_dynamo)?;
+
+    // A projection path into a key attribute, before the key itself is checked.
+    if let Some((paths, maps)) = &projection_paths {
+        crate::expression_helpers::reject_paths_into_keys(
+            &key_info,
+            paths.iter().map(Vec::as_slice),
+            maps,
+        )?;
+    }
 
     extenddb_core::validation::validate_get_item(
         &input,
