@@ -385,6 +385,79 @@ class TestBatchWriteItem:
             )
         assert exc_info.value.response["Error"]["Code"] == "ValidationException"
 
+    def test_batch_write_refused_writes_nothing(self, dynamodb_client, hash_range_table):
+        """A batch refused for one invalid request writes none of its requests.
+
+        DynamoDB validates every request before it writes any: a valid put
+        ahead of a delete that lacks the sort key, a put that lacks it, or a
+        put whose sort key is of another type is not written.
+        """
+        invalid = [
+            {"DeleteRequest": {"Key": {"pk": {"S": "atomic-del"}}}},
+            {"PutRequest": {"Item": {"pk": {"S": "atomic-put"}}}},
+            {"PutRequest": {"Item": {"pk": {"S": "atomic-type"}, "sk": {"N": "1"}}}},
+        ]
+        for i, bad in enumerate(invalid):
+            good = {"pk": {"S": f"atomic-good-{i}-{uuid.uuid4().hex[:6]}"}, "sk": {"S": "1"}}
+            with pytest.raises(ClientError) as exc_info:
+                dynamodb_client.batch_write_item(
+                    RequestItems={hash_range_table: [{"PutRequest": {"Item": good}}, bad]}
+                )
+            assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+            got = dynamodb_client.get_item(TableName=hash_range_table, Key=good, ConsistentRead=True)
+            assert "Item" not in got, f"{bad}: the valid put ahead of it was written"
+
+    def test_batch_write_refused_writes_nothing_across_tables(
+        self, dynamodb_client, hash_table, hash_range_table
+    ):
+        """An invalid request for one table keeps another table's requests unwritten.
+
+        Each table gets a valid put, and the invalid request comes after the valid
+        one in its table, so whichever order the server takes the tables in, a
+        server that validates as it writes has written something before it refuses.
+        """
+        tag = f"atomic-cross-{uuid.uuid4().hex[:6]}"
+        good_hash = {"pk": {"S": tag}}
+        good_range = {"pk": {"S": tag}, "sk": {"S": "1"}}
+        bad = {"PutRequest": {"Item": {"pk": {"S": f"{tag}-bad"}}}}  # lacks the sort key
+        with pytest.raises(ClientError) as exc_info:
+            dynamodb_client.batch_write_item(
+                RequestItems={
+                    hash_table: [{"PutRequest": {"Item": good_hash}}],
+                    hash_range_table: [{"PutRequest": {"Item": good_range}}, bad],
+                }
+            )
+        assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+        for table, key in ((hash_table, good_hash), (hash_range_table, good_range)):
+            got = dynamodb_client.get_item(TableName=table, Key=key, ConsistentRead=True)
+            assert "Item" not in got, f"{table}: a put from the refused batch was written"
+
+    def test_batch_write_refused_for_index_key_writes_nothing(self, dynamodb_client):
+        """A put whose secondary-index key has another type refuses the batch before any write."""
+        with scoped_table(
+            dynamodb_client,
+            attribute_definitions=[
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "g", "AttributeType": "S"},
+            ],
+            GlobalSecondaryIndexes=[
+                {
+                    "IndexName": "by_g",
+                    "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "ALL"},
+                }
+            ],
+        ) as table:
+            good = {"pk": {"S": "ix-good"}, "g": {"S": "a"}}
+            bad = {"pk": {"S": "ix-bad"}, "g": {"N": "1"}}
+            with pytest.raises(ClientError) as exc_info:
+                dynamodb_client.batch_write_item(
+                    RequestItems={table: [{"PutRequest": {"Item": good}}, {"PutRequest": {"Item": bad}}]}
+                )
+            assert exc_info.value.response["Error"]["Code"] == "ValidationException"
+            got = dynamodb_client.get_item(TableName=table, Key={"pk": {"S": "ix-good"}}, ConsistentRead=True)
+            assert "Item" not in got, "the valid put ahead of the index-key fault was written"
+
     def test_batch_write_put_oversized_item(self, dynamodb_client, hash_table):
         """BatchWriteItem PutRequest with item > 400 KB returns ValidationException."""
         big_value = "x" * (400 * 1024 + 1)

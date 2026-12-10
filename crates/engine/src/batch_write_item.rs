@@ -11,11 +11,11 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::ExpressionMaps;
 use extenddb_core::types::{
     BatchWriteItemInput, BatchWriteItemOutput, Item, KeySchemaElement, ReturnItemCollectionMetrics,
-    WriteRequest, extract_key, item_size_bytes,
+    TableKeyInfo, WriteRequest, extract_key, item_size_bytes,
 };
 use extenddb_core::validation::{
-    validate_attribute_name_sizes, validate_batch_item_keys, validate_batch_key_only,
-    validate_item_nesting_depth, validate_item_size, validate_key_sizes,
+    IndexKeyRef, validate_attribute_name_sizes, validate_batch_item_keys, validate_batch_key_only,
+    validate_index_keys, validate_item_nesting_depth, validate_item_size, validate_key_sizes,
 };
 
 use crate::OperationContext;
@@ -79,34 +79,26 @@ pub async fn handle_batch_write_item(
     let mut per_table_gsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
     let mut per_table_lsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
 
+    // Validate every request of every table before writing any of them. DynamoDB
+    // refuses the whole batch, and writes nothing, when one request is invalid or
+    // one table does not exist; validating inside the write loop would leave the
+    // requests before the invalid one written behind a ValidationException.
+    let mut validated: Vec<(&String, &Vec<WriteRequest>, TableKeyInfo)> =
+        Vec::with_capacity(input.request_items.len());
     for (table_name, reqs) in &input.request_items {
         let key_info = ctx
             .table_key_info_uncached(table_name)
             .await
             .map_err(storage_err_to_dynamo)?;
+        validate_requests(reqs, &key_info, ctx)?;
+        validated.push((table_name, reqs, key_info));
+    }
 
-        // Validate: no duplicate keys within the same table (using key schema)
-        validate_no_duplicate_keys(reqs, &key_info.key_schema)?;
-
+    for (table_name, reqs, key_info) in validated {
         let view_type = stream_capture::stream_view_type(&key_info);
 
         for wr in reqs {
             if let Some(put) = &wr.put_request {
-                validate_batch_item_keys(
-                    &put.item,
-                    &key_info.key_schema,
-                    &key_info.attribute_definitions,
-                )?;
-                validate_item_nesting_depth(&put.item)?;
-                validate_item_size(&put.item, ctx.limits.max_item_size_bytes)?;
-                validate_attribute_name_sizes(&put.item, &ctx.limits)?;
-                validate_key_sizes(&put.item, &key_info.key_schema, &ctx.limits)?;
-                extenddb_core::validation::validate_vector_write(
-                    &put.item,
-                    &key_info.vector_indexes,
-                    &key_info.attribute_definitions,
-                )?;
-
                 collect_icm_if_needed(
                     input.return_item_collection_metrics,
                     &key_info,
@@ -153,12 +145,6 @@ pub async fn handle_batch_write_item(
                     }
                 }
             } else if let Some(del) = &wr.delete_request {
-                validate_batch_key_only(
-                    &del.key,
-                    &key_info.key_schema,
-                    &key_info.attribute_definitions,
-                )?;
-
                 collect_icm_if_needed(
                     input.return_item_collection_metrics,
                     &key_info,
@@ -261,6 +247,53 @@ pub async fn handle_batch_write_item(
 
 /// Validate that no two write requests in the same table target the same key.
 ///
+/// Validate one table's write requests, all of them, without writing: duplicate
+/// keys, then each put's keys, secondary-index keys (type, then non-empty),
+/// nesting depth, item size, attribute-name sizes, key sizes and vector
+/// attributes, and each delete's key.
+fn validate_requests(
+    reqs: &[WriteRequest],
+    key_info: &TableKeyInfo,
+    ctx: &OperationContext,
+) -> Result<(), DynamoDbError> {
+    validate_no_duplicate_keys(reqs, &key_info.key_schema)?;
+    let index_refs: Vec<IndexKeyRef<'_>> = key_info
+        .global_secondary_indexes
+        .iter()
+        .chain(&key_info.local_secondary_indexes)
+        .map(|ix| IndexKeyRef {
+            index_name: &ix.index_name,
+            key_schema: &ix.key_schema,
+        })
+        .collect();
+    for wr in reqs {
+        if let Some(put) = &wr.put_request {
+            validate_batch_item_keys(
+                &put.item,
+                &key_info.key_schema,
+                &key_info.attribute_definitions,
+            )?;
+            validate_index_keys(&put.item, &index_refs, &key_info.attribute_definitions)?;
+            validate_item_nesting_depth(&put.item)?;
+            validate_item_size(&put.item, ctx.limits.max_item_size_bytes)?;
+            validate_attribute_name_sizes(&put.item, &ctx.limits)?;
+            validate_key_sizes(&put.item, &key_info.key_schema, &ctx.limits)?;
+            extenddb_core::validation::validate_vector_write(
+                &put.item,
+                &key_info.vector_indexes,
+                &key_info.attribute_definitions,
+            )?;
+        } else if let Some(del) = &wr.delete_request {
+            validate_batch_key_only(
+                &del.key,
+                &key_info.key_schema,
+                &key_info.attribute_definitions,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// `DynamoDB` returns `ValidationException` for duplicate keys within a single
 /// `BatchWriteItem` request for the same table.
 ///
