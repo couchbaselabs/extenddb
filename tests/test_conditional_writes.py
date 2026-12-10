@@ -22,7 +22,7 @@ import pytest
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from conftest import wait_for_active, wait_for_deleted
+from conftest import scoped_table, wait_for_active, wait_for_deleted
 
 
 def _make_client():
@@ -271,6 +271,112 @@ class TestConditionalPutItem:
 # ---------------------------------------------------------------------------
 # BETWEEN bounds validation (27a6d99)
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Operand rules checked before evaluation
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="class")
+def operand_tables(dynamodb_client):
+    """A hash-only table holding one item, and an empty one."""
+    with scoped_table(dynamodb_client) as full, scoped_table(dynamodb_client) as empty:
+        dynamodb_client.put_item(
+            TableName=full, Item={"pk": {"S": "p"}, "a": {"S": "x"}, "b": {"N": "1"}}
+        )
+        yield full, empty
+
+
+class TestOperandRulesBeforeEvaluation:
+    """DynamoDB checks these operand rules on the whole expression before
+    evaluating it, so a short-circuited branch, a missing item and an empty
+    table are refused too, with a ValidationException.
+    """
+
+    @staticmethod
+    def refused(call, **kwargs) -> str:
+        with pytest.raises(ClientError) as exc_info:
+            call(**kwargs)
+        err = exc_info.value.response["Error"]
+        assert err["Code"] == "ValidationException", err
+        return err["Message"]
+
+    def test_between_bounds_behind_a_short_circuit(self, dynamodb_client, operand_tables):
+        full, empty = operand_tables
+        reversed_bounds = {":lo": {"N": "5"}, ":hi": {"N": "1"}}
+        for table, flt in [
+            (full, "attribute_exists(z) AND a BETWEEN :lo AND :hi"),
+            (full, "attribute_not_exists(z) OR a BETWEEN :lo AND :hi"),
+            (empty, "a BETWEEN :lo AND :hi"),
+        ]:
+            m = self.refused(
+                dynamodb_client.scan,
+                TableName=table,
+                FilterExpression=flt,
+                ExpressionAttributeValues=reversed_bounds,
+            )
+            assert "upper bound to be greater than or equal to lower bound" in m, (flt, m)
+        m = self.refused(
+            dynamodb_client.delete_item,
+            TableName=full,
+            Key={"pk": {"S": "missing"}},
+            ConditionExpression="attribute_exists(pk) AND a BETWEEN :lo AND :hi",
+            ExpressionAttributeValues={":lo": {"S": "a"}, ":hi": {"N": "1"}},
+        )
+        assert "same data type" in m, m
+
+    def test_attribute_type_name_is_checked(self, dynamodb_client, operand_tables):
+        full, empty = operand_tables
+        m = self.refused(
+            dynamodb_client.scan,
+            TableName=empty,
+            FilterExpression="attribute_type(a, :t)",
+            ExpressionAttributeValues={":t": {"S": "STRING"}},
+        )
+        assert m.startswith("Invalid FilterExpression: Invalid attribute type name found; type: STRING"), m
+        m = self.refused(
+            dynamodb_client.update_item,
+            TableName=full,
+            Key={"pk": {"S": "p"}},
+            UpdateExpression="SET c = :t",
+            ConditionExpression="attribute_type(a, :t)",
+            ExpressionAttributeValues={":t": {"S": "X"}},
+        )
+        assert m.startswith("Invalid ConditionExpression: Invalid attribute type name found; type: X"), m
+
+    def test_repeated_first_operand_is_refused(self, dynamodb_client, operand_tables):
+        full, _ = operand_tables
+        for cond, operator in [
+            ("#b = #b", "="),
+            ("#b < b", "<"),
+            ("#b BETWEEN #b AND :v", "BETWEEN"),
+            ("#b IN (:v, #b)", "IN"),
+        ]:
+            m = self.refused(
+                dynamodb_client.update_item,
+                TableName=full,
+                Key={"pk": {"S": "p"}},
+                UpdateExpression="SET c = :v",
+                ConditionExpression=cond,
+                ExpressionAttributeNames={"#b": "b"},
+                ExpressionAttributeValues={":v": {"N": "5"}},
+            )
+            assert "first operand must be distinct" in m, (cond, m)
+            assert f"operator: {operator}, first operand: [b]" in m, (cond, m)
+        got = dynamodb_client.get_item(TableName=full, Key={"pk": {"S": "p"}}, ConsistentRead=True)
+        assert "c" not in got["Item"], "a refused update was applied"
+
+    def test_begins_with_operand_type_on_a_missing_item(self, dynamodb_client, operand_tables):
+        full, _ = operand_tables
+        m = self.refused(
+            dynamodb_client.delete_item,
+            TableName=full,
+            Key={"pk": {"S": "missing"}},
+            ConditionExpression="b = :z AND begins_with(a, :m)",
+            ExpressionAttributeValues={":z": {"N": "0"}, ":m": {"M": {"x": {"S": "y"}}}},
+        )
+        assert "operator or function: begins_with, operand type: M" in m, m
 
 
 class TestBetweenBoundsValidation:

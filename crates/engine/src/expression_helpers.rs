@@ -9,7 +9,7 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::expression::{
     Expr, ExpressionKind, ExpressionMaps, KeyCondition, PathElement, Token, UpdateAction,
     parse_condition_with_depth_limit, parse_key_condition, parse_projection, parse_update_from,
-    tokenize_for, tokenize_with_limit, validate_no_reserved_words, validate_ordering_operand_types,
+    tokenize_for, tokenize_with_limit, validate_condition_operands, validate_no_reserved_words,
 };
 use extenddb_core::limits::LimitsConfig;
 use extenddb_core::types::{AttributeValue, ConditionalOperator, ExpectedAttributeValue};
@@ -203,7 +203,7 @@ pub fn resolve_condition(
     let maps = build_expression_maps(names, values);
     let condition = parse_optional_condition(condition_expression, limits)?;
     if let Some(ref expr) = condition {
-        validate_ordering_operand_types(expr, &maps)
+        validate_condition_operands(expr, &maps)
             .map_err(|e| prefix_expression_error(e, ExpressionKind::Condition))?;
     }
     Ok((condition, maps))
@@ -275,7 +275,7 @@ pub fn prefix_expression_error(err: DynamoDbError, kind: ExpressionKind) -> Dyna
                 DynamoDbError::ValidationException(format!("Invalid {kind}:{rest}"))
             } else if let Some(rest) = msg.strip_prefix("Invalid expression:") {
                 DynamoDbError::ValidationException(format!("Invalid {kind}:{rest}"))
-            } else if msg.starts_with("Invalid ") || msg.starts_with("1 validation") {
+            } else if names_its_own_kind(&msg) {
                 DynamoDbError::ValidationException(msg)
             } else {
                 DynamoDbError::ValidationException(format!("Invalid {kind}: {msg}"))
@@ -285,10 +285,37 @@ pub fn prefix_expression_error(err: DynamoDbError, kind: ExpressionKind) -> Dyna
     }
 }
 
+/// Whether a refusal already starts the way the service words it, so the kind
+/// prefix is not added again (`Invalid KeyConditionExpression: …`,
+/// `1 validation error detected: …`). The `attribute_type` refusal also starts
+/// with "Invalid" but names no expression, and the service prefixes it.
+fn names_its_own_kind(msg: &str) -> bool {
+    (msg.starts_with("Invalid ") && !msg.starts_with("Invalid attribute type name found"))
+        || msg.starts_with("1 validation")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use extenddb_core::limits::LimitsConfig;
+
+    #[test]
+    fn attribute_type_refusal_gets_the_kind_prefix() {
+        let refusal = "Invalid attribute type name found; type: X, valid types: {S,SS,N,NS,B,BS,BOOL,NULL,L,M}";
+        for (kind, head) in [
+            (ExpressionKind::Filter, "Invalid FilterExpression: "),
+            (ExpressionKind::Condition, "Invalid ConditionExpression: "),
+        ] {
+            let out = prefix_expression_error(DynamoDbError::ValidationException(refusal.to_owned()), kind);
+            assert!(
+                matches!(&out, DynamoDbError::ValidationException(m) if *m == format!("{head}{refusal}")),
+                "{out:?}"
+            );
+        }
+        let own = "Invalid KeyConditionExpression: Attribute name is a reserved keyword; reserved keyword: size";
+        let out = prefix_expression_error(DynamoDbError::ValidationException(own.to_owned()), ExpressionKind::Filter);
+        assert!(matches!(&out, DynamoDbError::ValidationException(m) if m == own), "{out:?}");
+    }
 
     const CONDITION_REDUNDANT: &str =
         "Invalid ConditionExpression: The expression has redundant parentheses;";

@@ -361,14 +361,12 @@ async fn prepare_write_op(
         );
         let condition = parse_optional_condition(put.condition_expression.as_deref(), &ctx.limits)?;
         if let Some(ref expr) = condition {
-            extenddb_core::expression::validate_ordering_operand_types(expr, &maps).map_err(
-                |e| {
-                    crate::expression_helpers::prefix_expression_error(
-                        e,
-                        extenddb_core::expression::ExpressionKind::Condition,
-                    )
-                },
-            )?;
+            extenddb_core::expression::validate_condition_operands(expr, &maps).map_err(|e| {
+                crate::expression_helpers::prefix_expression_error(
+                    e,
+                    extenddb_core::expression::ExpressionKind::Condition,
+                )
+            })?;
         }
         // Transactions accept names/values with no expression (unlike single-item
         // APIs); only check for unused refs when a condition is present.
@@ -414,14 +412,12 @@ async fn prepare_write_op(
         );
         let condition = parse_optional_condition(del.condition_expression.as_deref(), &ctx.limits)?;
         if let Some(ref expr) = condition {
-            extenddb_core::expression::validate_ordering_operand_types(expr, &maps).map_err(
-                |e| {
-                    crate::expression_helpers::prefix_expression_error(
-                        e,
-                        extenddb_core::expression::ExpressionKind::Condition,
-                    )
-                },
-            )?;
+            extenddb_core::expression::validate_condition_operands(expr, &maps).map_err(|e| {
+                crate::expression_helpers::prefix_expression_error(
+                    e,
+                    extenddb_core::expression::ExpressionKind::Condition,
+                )
+            })?;
         }
         if condition.is_some() {
             let exprs: Vec<&extenddb_core::expression::Expr> = condition.iter().collect();
@@ -483,14 +479,12 @@ async fn prepare_write_op(
         }
         let condition = parse_optional_condition(upd.condition_expression.as_deref(), &ctx.limits)?;
         if let Some(ref expr) = condition {
-            extenddb_core::expression::validate_ordering_operand_types(expr, &maps).map_err(
-                |e| {
-                    crate::expression_helpers::prefix_expression_error(
-                        e,
-                        extenddb_core::expression::ExpressionKind::Condition,
-                    )
-                },
-            )?;
+            extenddb_core::expression::validate_condition_operands(expr, &maps).map_err(|e| {
+                crate::expression_helpers::prefix_expression_error(
+                    e,
+                    extenddb_core::expression::ExpressionKind::Condition,
+                )
+            })?;
         }
         {
             let exprs: Vec<&extenddb_core::expression::Expr> = condition.iter().collect();
@@ -535,14 +529,12 @@ async fn prepare_write_op(
         );
         let condition =
             crate::expression_helpers::parse_condition_expr(&cc.condition_expression, &ctx.limits)?;
-        extenddb_core::expression::validate_ordering_operand_types(&condition, &maps).map_err(
-            |e| {
-                crate::expression_helpers::prefix_expression_error(
-                    e,
-                    extenddb_core::expression::ExpressionKind::Condition,
-                )
-            },
-        )?;
+        extenddb_core::expression::validate_condition_operands(&condition, &maps).map_err(|e| {
+            crate::expression_helpers::prefix_expression_error(
+                e,
+                extenddb_core::expression::ExpressionKind::Condition,
+            )
+        })?;
         {
             let exprs: Vec<&extenddb_core::expression::Expr> = vec![&condition];
             extenddb_core::expression::validate_unused_attributes(
