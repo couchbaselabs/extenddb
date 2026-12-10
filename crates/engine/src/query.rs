@@ -22,7 +22,7 @@ use crate::create_table::storage_err_to_dynamo;
 use crate::expression_helpers::{build_expression_maps, parse_optional_filter};
 use crate::index_helpers::{
     VectorIndexReadRefusal, classify_unresolved_index_read, combined_lek_key_schema,
-    validate_query_exclusive_start_key,
+    validate_query_exclusive_start_key, validate_query_filter_projection,
 };
 use crate::legacy_filter::{desugar_filter, desugar_key_conditions};
 use crate::read_helpers::{PostRead, read_page};
@@ -415,6 +415,11 @@ pub async fn handle_query(
             &kc_names,
             &kc_values,
         )?;
+    }
+
+    // A filter may name only attributes the queried index projects.
+    if let (Some(f), Some(idx)) = (&filter, &index_info) {
+        validate_query_filter_projection(f, &maps, idx, &key_info.key_schema)?;
     }
 
     // Validate Select vs ProjectionExpression and index requirements (shared

@@ -3,7 +3,10 @@
 
 //! Shared helpers for secondary index operations in the engine layer.
 
+use std::collections::BTreeSet;
+
 use extenddb_core::error::DynamoDbError;
+use extenddb_core::expression::{Expr, ExpressionMaps, PathElement};
 use extenddb_core::types::{
     AttributeDefinition, AttributeValue, DescribeTableInput, IndexInfo, IndexStatus, Item,
     KeySchemaElement, ProjectionType, ScalarAttributeType, TableKeyInfo, VectorIndexDescription,
@@ -63,6 +66,98 @@ pub fn apply_index_projection(
                 .filter(|(k, _)| allowed.contains(k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
+        }
+    }
+}
+
+/// Refuse a Query of a secondary index whose filter names an attribute the
+/// index does not project.
+///
+/// A Query reads only what its index holds, so `DynamoDB` refuses a filter on
+/// anything else, for a global and a local index alike. The attributes are the
+/// top-level names the filter's paths start from (`m` for `m.x`), resolved
+/// through `#name` references and listed sorted. A Scan is not refused: its
+/// filter is evaluated against the index rows, so the attribute is absent.
+///
+/// # Errors
+///
+/// Returns `ValidationException` naming the index and the attributes it does
+/// not project.
+pub fn validate_query_filter_projection(
+    filter: &Expr,
+    maps: &ExpressionMaps,
+    index_info: &IndexInfo,
+    base_key_schema: &[KeySchemaElement],
+) -> Result<(), DynamoDbError> {
+    if index_info.projection.projection_type == ProjectionType::All {
+        return Ok(());
+    }
+    let mut named = BTreeSet::new();
+    filter_top_names(filter, maps, &mut named);
+    let projected = |n: &str| {
+        base_key_schema
+            .iter()
+            .chain(&index_info.key_schema)
+            .any(|k| k.attribute_name == n)
+            || index_info
+                .projection
+                .non_key_attributes
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|x| x == n))
+    };
+    let missing: Vec<&str> = named
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !projected(n))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(DynamoDbError::ValidationException(format!(
+        "One or more parameter values were invalid: Secondary index {} does not project one or more filter attributes: [{}]",
+        index_info.index_name,
+        missing.join(", ")
+    )))
+}
+
+/// The top-level attribute names `expr`'s paths start from. A `#name` that is
+/// not in `maps` is kept as written (it is refused elsewhere).
+fn filter_top_names(expr: &Expr, maps: &ExpressionMaps, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Path(elements) => {
+            if let Some(PathElement::Attribute(n)) = elements.first() {
+                let resolved = n
+                    .strip_prefix('#')
+                    .and_then(|r| maps.names.get(r))
+                    .unwrap_or(n);
+                out.insert(resolved.clone());
+            }
+        }
+        Expr::Placeholder(_) => {}
+        Expr::Compare { left, right, .. } | Expr::Arithmetic { left, right, .. } => {
+            filter_top_names(left, maps, out);
+            filter_top_names(right, maps, out);
+        }
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            filter_top_names(l, maps, out);
+            filter_top_names(r, maps, out);
+        }
+        Expr::Not(inner) => filter_top_names(inner, maps, out),
+        Expr::Function { args, .. } => {
+            for a in args {
+                filter_top_names(a, maps, out);
+            }
+        }
+        Expr::Between { operand, low, high } => {
+            for e in [operand, low, high] {
+                filter_top_names(e, maps, out);
+            }
+        }
+        Expr::In { operand, list } => {
+            filter_top_names(operand, maps, out);
+            for e in list {
+                filter_top_names(e, maps, out);
+            }
         }
     }
 }
@@ -250,6 +345,167 @@ mod tests {
     use extenddb_core::types::{
         DistanceFunction, IndexStatus, Projection, VectorAttribute, VectorIndexDescription,
     };
+
+    mod filter_projection {
+        use super::super::validate_query_filter_projection;
+        use crate::expression_helpers::parse_condition_expr;
+        use extenddb_core::error::DynamoDbError;
+        use extenddb_core::expression::ExpressionMaps;
+        use extenddb_core::limits::LimitsConfig;
+        use extenddb_core::types::{
+            IndexInfo, IndexType, KeySchemaElement, KeyType, Projection, ProjectionType,
+        };
+        use std::collections::HashMap;
+
+        fn el(name: &str, key_type: KeyType) -> KeySchemaElement {
+            KeySchemaElement {
+                attribute_name: name.to_owned(),
+                key_type,
+            }
+        }
+
+        fn table_keys() -> Vec<KeySchemaElement> {
+            vec![el("pk", KeyType::Hash), el("sk", KeyType::Range)]
+        }
+
+        fn index(
+            name: &str,
+            index_type: IndexType,
+            keys: Vec<KeySchemaElement>,
+            projection_type: ProjectionType,
+            include: Option<&[&str]>,
+        ) -> IndexInfo {
+            IndexInfo {
+                index_name: name.to_owned(),
+                index_id: name.to_owned(),
+                index_type,
+                key_schema: keys,
+                projection: Projection {
+                    projection_type,
+                    non_key_attributes: include
+                        .map(|a| a.iter().map(|s| (*s).to_owned()).collect()),
+                },
+            }
+        }
+
+        fn gsi_keys() -> IndexInfo {
+            index(
+                "gsi_keys",
+                IndexType::Gsi,
+                vec![el("b", KeyType::Hash)],
+                ProjectionType::KeysOnly,
+                None,
+            )
+        }
+
+        fn check(filter: &str, names: &[(&str, &str)], idx: &IndexInfo) -> Option<String> {
+            let expr = parse_condition_expr(filter, &LimitsConfig::default()).unwrap();
+            let names: HashMap<String, String> = names
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let maps = ExpressionMaps::new(names, HashMap::new());
+            match validate_query_filter_projection(&expr, &maps, idx, &table_keys()) {
+                Ok(()) => None,
+                Err(DynamoDbError::ValidationException(m)) => Some(m),
+                Err(e) => panic!("unexpected error {e:?}"),
+            }
+        }
+
+        #[test]
+        fn unprojected_filter_attributes_are_refused_and_listed_sorted() {
+            assert_eq!(
+                check("attribute_exists(d) AND a = :a", &[], &gsi_keys()).as_deref(),
+                Some(
+                    "One or more parameter values were invalid: Secondary index gsi_keys does not project one or more filter attributes: [a, d]"
+                )
+            );
+        }
+
+        #[test]
+        fn every_operand_position_counts_once() {
+            let m = check(
+                "size(d) > :z OR (:v = d AND d BETWEEN :l AND :h) OR e IN (:v, f)",
+                &[],
+                &gsi_keys(),
+            );
+            assert!(m.unwrap().ends_with("filter attributes: [d, e, f]"));
+        }
+
+        #[test]
+        fn a_nested_path_names_its_top_level_attribute() {
+            assert!(
+                check("attribute_exists(m.x[0])", &[], &gsi_keys())
+                    .unwrap()
+                    .ends_with("[m]")
+            );
+        }
+
+        #[test]
+        fn names_are_resolved() {
+            assert!(
+                check("attribute_exists(#n)", &[("n", "d")], &gsi_keys())
+                    .unwrap()
+                    .ends_with("[d]")
+            );
+            assert_eq!(
+                check("attribute_exists(#n)", &[("n", "b")], &gsi_keys()),
+                None
+            );
+        }
+
+        #[test]
+        fn table_and_index_keys_and_included_attributes_are_projected() {
+            assert_eq!(
+                check(
+                    "attribute_exists(pk) AND sk > :z AND b = :b",
+                    &[],
+                    &gsi_keys()
+                ),
+                None
+            );
+            let incl = index(
+                "gsi_incl",
+                IndexType::Gsi,
+                vec![el("b", KeyType::Hash)],
+                ProjectionType::Include,
+                Some(&["a", "m"]),
+            );
+            assert_eq!(check("a = :a AND attribute_exists(m.x)", &[], &incl), None);
+            assert!(
+                check("attribute_exists(d)", &[], &incl)
+                    .unwrap()
+                    .contains("Secondary index gsi_incl does not project")
+            );
+        }
+
+        #[test]
+        fn a_local_index_is_refused_alike() {
+            let lsi = index(
+                "lsi_c",
+                IndexType::Lsi,
+                vec![el("pk", KeyType::Hash), el("c", KeyType::Range)],
+                ProjectionType::KeysOnly,
+                None,
+            );
+            assert!(check("attribute_exists(b)", &[], &lsi).unwrap().contains(
+                "Secondary index lsi_c does not project one or more filter attributes: [b]"
+            ));
+            assert_eq!(check("c = :c", &[], &lsi), None);
+        }
+
+        #[test]
+        fn an_all_projection_refuses_nothing() {
+            let all = index(
+                "gsi_all",
+                IndexType::Gsi,
+                vec![el("b", KeyType::Hash)],
+                ProjectionType::All,
+                None,
+            );
+            assert_eq!(check("attribute_exists(anything)", &[], &all), None);
+        }
+    }
 
     fn description(index_status: IndexStatus, backfilling: Option<bool>) -> VectorIndexDescription {
         VectorIndexDescription {
