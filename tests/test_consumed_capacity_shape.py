@@ -83,3 +83,66 @@ def test_batch_write_consumed_capacity_shape(dynamodb_client, table):
         ReturnConsumedCapacity="TOTAL",
     )
     _assert_only_capacity_units(resp["ConsumedCapacity"][0])
+
+
+@pytest.fixture()
+def gsi_table(create_and_cleanup_table):
+    return create_and_cleanup_table(
+        AttributeDefinitions=[
+            {"AttributeName": "pk", "AttributeType": "S"},
+            {"AttributeName": "g", "AttributeType": "S"},
+            {"AttributeName": "h", "AttributeType": "S"},
+        ],
+        GlobalSecondaryIndexes=[
+            {
+                "IndexName": "gix",
+                "KeySchema": [{"AttributeName": "g", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+            },
+            {
+                "IndexName": "gix_keys",
+                "KeySchema": [{"AttributeName": "h", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "KEYS_ONLY"},
+            },
+        ],
+    )["TableDescription"]["TableName"]
+
+
+@pytest.mark.parametrize("granularity", ["TOTAL", "INDEXES"])
+@pytest.mark.parametrize("request_kind", ["put", "delete"])
+def test_batch_write_total_includes_index_writes(
+    dynamodb_client, gsi_table, granularity, request_kind
+):
+    """A batch write charges each GSI it touches under TOTAL as under INDEXES, as PutItem does.
+
+    One small item carrying both index keys: table 1 + gix 1 + gix_keys 1.
+    """
+    item = {"pk": {"S": "w1"}, "g": {"S": "x"}, "h": {"S": "y"}}
+    if request_kind == "put":
+        req = {"PutRequest": {"Item": item}}
+    else:
+        dynamodb_client.put_item(TableName=gsi_table, Item=item)
+        req = {"DeleteRequest": {"Key": {"pk": {"S": "w1"}}}}
+    resp = dynamodb_client.batch_write_item(
+        RequestItems={gsi_table: [req]}, ReturnConsumedCapacity=granularity
+    )
+    (cc,) = resp["ConsumedCapacity"]
+    _assert_only_capacity_units(cc)
+    assert cc["CapacityUnits"] == 3.0, cc
+    if granularity == "INDEXES":
+        assert cc["Table"]["CapacityUnits"] == 1.0, cc
+        assert {k: v["CapacityUnits"] for k, v in cc["GlobalSecondaryIndexes"].items()} == {
+            "gix": 1.0,
+            "gix_keys": 1.0,
+        }, cc
+    else:
+        assert "Table" not in cc and "GlobalSecondaryIndexes" not in cc, cc
+
+
+def test_batch_write_total_without_index_keys_is_the_table_alone(dynamodb_client, gsi_table):
+    """An item with no index key touches no GSI: TOTAL is the table's units alone."""
+    resp = dynamodb_client.batch_write_item(
+        RequestItems={gsi_table: [{"PutRequest": {"Item": {"pk": {"S": "w2"}}}}]},
+        ReturnConsumedCapacity="TOTAL",
+    )
+    assert resp["ConsumedCapacity"] == [{"TableName": gsi_table, "CapacityUnits": 1.0}]

@@ -71,10 +71,13 @@ pub async fn handle_batch_write_item(
         HashMap::new();
     let mut total_wcu: f64 = 0.0;
     let mut per_table_wcu: HashMap<String, f64> = HashMap::new();
-    // Per-table per-index write units, populated only when INDEXES is
-    // requested: attributing them needs each write's old image, which is
-    // an extra read the aggregate-only shapes never pay for.
-    let want_index_cc =
+    // Per-table per-index write units, populated whenever capacity is
+    // requested: they need each write's old image, an extra read that only
+    // NONE skips. TOTAL includes them in the aggregate, as PutItem's does;
+    // INDEXES also breaks them out.
+    let want_cc =
+        input.return_consumed_capacity != extenddb_core::types::ReturnConsumedCapacity::None;
+    let breakdown =
         input.return_consumed_capacity == extenddb_core::types::ReturnConsumedCapacity::Indexes;
     let mut per_table_gsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
     let mut per_table_lsi: HashMap<String, HashMap<String, f64>> = HashMap::new();
@@ -129,14 +132,14 @@ pub async fn handle_batch_write_item(
                     .put_item(
                         &key_info,
                         put.item.clone(),
-                        need_old_for_stream || want_index_cc,
+                        need_old_for_stream || want_cc,
                         None,
                         &empty_maps,
                         stream.as_ref(),
                     )
                     .await
                     .map_err(storage_err_to_dynamo)?;
-                if want_index_cc {
+                if want_cc {
                     let (gsi, lsi) = capacity_helpers::index_write_units(
                         old_item.as_ref(),
                         Some(&put.item),
@@ -183,14 +186,14 @@ pub async fn handle_batch_write_item(
                     .delete_item(
                         &key_info,
                         &del.key,
-                        need_old_for_stream || want_index_cc,
+                        need_old_for_stream || want_cc,
                         None,
                         &empty_maps,
                         stream.as_ref(),
                     )
                     .await
                     .map_err(storage_err_to_dynamo)?;
-                if want_index_cc {
+                if want_cc {
                     let (gsi, lsi) = capacity_helpers::index_write_units(
                         old_item.as_ref(),
                         None,
@@ -210,32 +213,25 @@ pub async fn handle_batch_write_item(
         }
     }
 
-    // With INDEXES, each per-table entry carries the arms the batch actually
-    // touched: base table plus every affected index, aggregate = their sum
-    // (pinned by the ground-truth runs of 2026-08-24: an indexed put and a
-    // sparse put in one batch answer total 3 = table 2 + gsi 1). TOTAL and
-    // NONE keep the aggregate-only shapes.
-    let consumed_capacity = if want_index_cc {
-        Some(
-            per_table_wcu
-                .iter()
-                .map(|(t, cu)| {
-                    extenddb_core::types::ConsumedCapacity::write_indexed(
-                        t,
-                        *cu,
-                        per_table_gsi.remove(t).unwrap_or_default(),
-                        per_table_lsi.remove(t).unwrap_or_default(),
-                        true,
-                    )
-                })
-                .collect(),
-        )
-    } else {
-        capacity_helpers::batch_write_capacity(
-            input.return_consumed_capacity,
-            per_table_wcu.iter().map(|(t, cu)| (t.as_str(), *cu)),
-        )
-    };
+    // Each per-table entry's aggregate is the base table plus every index the
+    // batch touched (pinned by the ground-truth runs of 2026-08-24: an indexed
+    // put and a sparse put in one batch answer total 3 = table 2 + gsi 1),
+    // under TOTAL as under INDEXES; INDEXES also carries the arms.
+    let consumed_capacity = want_cc.then(|| {
+        capacity_helpers::CAPACITY_REQUEST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        per_table_wcu
+            .iter()
+            .map(|(t, cu)| {
+                extenddb_core::types::ConsumedCapacity::write_indexed(
+                    t,
+                    *cu,
+                    per_table_gsi.remove(t).unwrap_or_default(),
+                    per_table_lsi.remove(t).unwrap_or_default(),
+                    breakdown,
+                )
+            })
+            .collect()
+    });
 
     // Per-item WCU already accumulated above (M-1: DynamoDB rounds per item, then sums).
     let wcu = total_wcu;
