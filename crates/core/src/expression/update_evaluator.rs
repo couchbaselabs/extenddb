@@ -314,13 +314,31 @@ fn apply_add(
 ///
 /// `DynamoDB` DELETE semantics: removes elements from a set.
 /// The value must be a set of the same type as the existing attribute.
-/// Supports nested paths (e.g. `DELETE myMap.tags :removeTags`).
+/// Supports nested paths (e.g. `DELETE myMap.tags :removeTags`), including a
+/// leaf that is a list element (`DELETE myList[0] :removeTags`).
 fn apply_delete(
     item: &mut BTreeMap<String, AttributeValue>,
     path: &[PathElement],
     value: &AttributeValue,
     maps: &ExpressionMaps,
 ) -> Result<(), DynamoDbError> {
+    // A list element: delete from the set at that position. A set left empty
+    // removes the element, as an emptied attribute is removed (DynamoDB Local
+    // agrees); an index past the end is a no-op.
+    if let Some((PathElement::Index(idx), parent)) = path.split_last()
+        && let Some(AttributeValue::L(list)) = navigate_to_value(item, parent, maps)?
+    {
+        let Some(existing) = list.get(*idx) else {
+            return Ok(());
+        };
+        match set_difference(existing, value)? {
+            Some(rest) => list[*idx] = rest,
+            None => {
+                list.remove(*idx);
+            }
+        }
+        return Ok(());
+    }
     let Some(target) = navigate_to_parent_map(item, path, maps)? else {
         return Ok(()); // Parent path doesn't exist — no-op
     };
@@ -332,41 +350,65 @@ fn apply_delete(
     let Some(existing) = target.get(&attr_name) else {
         return Ok(()); // No-op if attribute doesn't exist
     };
+    match set_difference(existing, value)? {
+        Some(rest) => {
+            target.insert(attr_name, rest);
+        }
+        None => {
+            target.remove(&attr_name);
+        }
+    }
+    Ok(())
+}
 
-    let new_value = match (existing, value) {
-        (AttributeValue::SS(existing_set), AttributeValue::SS(remove_set)) => {
-            let remaining: BTreeSet<_> = existing_set.difference(remove_set).cloned().collect();
-            if remaining.is_empty() {
-                target.remove(&attr_name);
-                return Ok(());
-            }
-            AttributeValue::SS(remaining)
-        }
-        (AttributeValue::NS(existing_set), AttributeValue::NS(remove_set)) => {
-            let remaining: BTreeSet<_> = existing_set.difference(remove_set).cloned().collect();
-            if remaining.is_empty() {
-                target.remove(&attr_name);
-                return Ok(());
-            }
-            AttributeValue::NS(remaining)
-        }
-        (AttributeValue::BS(existing_set), AttributeValue::BS(remove_set)) => {
-            let remaining: BTreeSet<_> = existing_set.difference(remove_set).cloned().collect();
-            if remaining.is_empty() {
-                target.remove(&attr_name);
-                return Ok(());
-            }
-            AttributeValue::BS(remaining)
-        }
+/// `existing` minus `remove`, two sets of one type; `None` when nothing remains.
+fn set_difference(
+    existing: &AttributeValue,
+    remove: &AttributeValue,
+) -> Result<Option<AttributeValue>, DynamoDbError> {
+    fn rest<T: Ord + Clone>(a: &BTreeSet<T>, b: &BTreeSet<T>) -> Option<BTreeSet<T>> {
+        let r: BTreeSet<T> = a.difference(b).cloned().collect();
+        (!r.is_empty()).then_some(r)
+    }
+    Ok(match (existing, remove) {
+        (AttributeValue::SS(a), AttributeValue::SS(b)) => rest(a, b).map(AttributeValue::SS),
+        (AttributeValue::NS(a), AttributeValue::NS(b)) => rest(a, b).map(AttributeValue::NS),
+        (AttributeValue::BS(a), AttributeValue::BS(b)) => rest(a, b).map(AttributeValue::BS),
         _ => {
             return Err(DynamoDbError::ValidationException(
                 "An operand in the update expression has an incorrect data type".to_owned(),
             ));
         }
-    };
+    })
+}
 
-    target.insert(attr_name, new_value);
-    Ok(())
+/// The value at a document path, without creating anything; `None` if the
+/// path does not exist in the item.
+fn navigate_to_value<'a>(
+    item: &'a mut BTreeMap<String, AttributeValue>,
+    path: &[PathElement],
+    maps: &ExpressionMaps,
+) -> Result<Option<&'a mut AttributeValue>, DynamoDbError> {
+    let Some((first, rest)) = path.split_first() else {
+        return Ok(None);
+    };
+    let Some(mut current) = item.get_mut(resolve_attr_name(first, maps)?.as_str()) else {
+        return Ok(None);
+    };
+    for element in rest {
+        let next = match (element, current) {
+            (PathElement::Attribute(_), AttributeValue::M(map)) => {
+                map.get_mut(resolve_attr_name(element, maps)?.as_str())
+            }
+            (PathElement::Index(idx), AttributeValue::L(list)) => list.get_mut(*idx),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        current = next;
+    }
+    Ok(Some(current))
 }
 
 /// Navigate a document path to the parent map of the leaf element, creating

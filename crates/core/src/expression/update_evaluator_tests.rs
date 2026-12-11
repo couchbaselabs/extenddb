@@ -495,6 +495,87 @@ fn delete_all_elements_removes_attribute() {
     assert!(!item.contains_key("tags"));
 }
 
+fn ss(xs: &[&str]) -> AttributeValue {
+    AttributeValue::SS(xs.iter().map(|x| (*x).to_owned()).collect())
+}
+
+fn delete_rm(
+    expr: &str,
+    item: &mut BTreeMap<String, AttributeValue>,
+    rm: AttributeValue,
+) -> Result<(), DynamoDbError> {
+    let mut values = HashMap::new();
+    values.insert("rm".into(), rm);
+    apply(expr, item, HashMap::new(), values)
+}
+
+#[test]
+fn delete_from_set_in_list_element() {
+    let mut item = BTreeMap::new();
+    item.insert(
+        "l".into(),
+        AttributeValue::L(vec![ss(&["a", "b"]), AttributeValue::S("x".into())]),
+    );
+    delete_rm("DELETE l[0] :rm", &mut item, ss(&["a"])).unwrap();
+    assert_eq!(
+        item["l"],
+        AttributeValue::L(vec![ss(&["b"]), AttributeValue::S("x".into())])
+    );
+}
+
+#[test]
+fn delete_from_set_in_nested_list_element() {
+    let mut inner = BTreeMap::new();
+    inner.insert("l".into(), AttributeValue::L(vec![ss(&["a", "b"])]));
+    let mut item = BTreeMap::new();
+    item.insert("m".into(), AttributeValue::M(inner));
+    delete_rm("DELETE m.l[0] :rm", &mut item, ss(&["b"])).unwrap();
+    let AttributeValue::M(m) = &item["m"] else {
+        panic!("Expected M")
+    };
+    assert_eq!(m["l"], AttributeValue::L(vec![ss(&["a"])]));
+}
+
+#[test]
+fn delete_emptying_a_list_element_removes_it() {
+    let mut item = BTreeMap::new();
+    item.insert(
+        "l".into(),
+        AttributeValue::L(vec![ss(&["a"]), AttributeValue::S("x".into())]),
+    );
+    delete_rm("DELETE l[0] :rm", &mut item, ss(&["a"])).unwrap();
+    assert_eq!(
+        item["l"],
+        AttributeValue::L(vec![AttributeValue::S("x".into())])
+    );
+}
+
+#[test]
+fn delete_from_list_element_of_another_type_is_refused() {
+    for element in [
+        AttributeValue::B(vec![1, 2]),
+        AttributeValue::S("a".into()),
+        AttributeValue::NS(["1".to_owned()].into_iter().collect()),
+    ] {
+        let mut item = BTreeMap::new();
+        item.insert("l".into(), AttributeValue::L(vec![element.clone()]));
+        let err = delete_rm("DELETE l[0] :rm", &mut item, ss(&["a"])).unwrap_err();
+        assert!(
+            matches!(err, DynamoDbError::ValidationException(ref m) if m.contains("incorrect data type")),
+            "{element:?}: {err:?}"
+        );
+        assert_eq!(item["l"], AttributeValue::L(vec![element]));
+    }
+}
+
+#[test]
+fn delete_past_the_end_of_a_list_is_a_noop() {
+    let mut item = BTreeMap::new();
+    item.insert("l".into(), AttributeValue::L(vec![ss(&["a"])]));
+    delete_rm("DELETE l[5] :rm", &mut item, ss(&["a"])).unwrap();
+    assert_eq!(item["l"], AttributeValue::L(vec![ss(&["a"])]));
+}
+
 #[test]
 fn set_nested_path() {
     let mut inner = BTreeMap::new();

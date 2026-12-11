@@ -2171,3 +2171,90 @@ class TestExpressionAttributeKeySyntax:
             TableName=syntax_table, Key={"pk": {"S": "item1"}},
         )
         assert resp["Item"]["v"]["S"] == "updated"
+
+
+class TestDeleteFromListElement:
+    """UpdateItem DELETE whose path ends in a list index acts on the set at that position."""
+
+    @pytest.fixture(scope="class")
+    def del_table(self, dynamodb_client):
+        with scoped_table(dynamodb_client) as name:
+            yield name
+
+    def _run(self, client, table, key, item, expr, remove):
+        client.put_item(TableName=table, Item=dict(item, pk={"S": key}))
+        client.update_item(
+            TableName=table,
+            Key={"pk": {"S": key}},
+            UpdateExpression=expr,
+            ExpressionAttributeValues={":rm": remove},
+        )
+        return client.get_item(TableName=table, Key={"pk": {"S": key}}, ConsistentRead=True)[
+            "Item"
+        ]
+
+    def test_delete_removes_from_the_set(self, dynamodb_client, del_table):
+        item = self._run(
+            dynamodb_client,
+            del_table,
+            "dl-1",
+            {"l": {"L": [{"SS": ["a", "b"]}, {"S": "x"}]}},
+            "DELETE l[0] :rm",
+            {"SS": ["a"]},
+        )
+        assert item["l"] == {"L": [{"SS": ["b"]}, {"S": "x"}]}
+
+    def test_delete_in_a_nested_list(self, dynamodb_client, del_table):
+        item = self._run(
+            dynamodb_client,
+            del_table,
+            "dl-2",
+            {"m": {"M": {"l": {"L": [{"NS": ["1", "2"]}]}}}},
+            "DELETE m.l[0] :rm",
+            {"NS": ["2"]},
+        )
+        assert item["m"] == {"M": {"l": {"L": [{"NS": ["1"]}]}}}
+
+    def test_delete_emptying_the_set_removes_the_element(self, dynamodb_client, del_table):
+        item = self._run(
+            dynamodb_client,
+            del_table,
+            "dl-3",
+            {"l": {"L": [{"SS": ["a"]}, {"S": "x"}]}},
+            "DELETE l[0] :rm",
+            {"SS": ["a"]},
+        )
+        assert item["l"] == {"L": [{"S": "x"}]}
+
+    @pytest.mark.parametrize(
+        "element", [{"B": b"ab"}, {"S": "a"}, {"NS": ["1"]}], ids=["B", "S", "NS"]
+    )
+    def test_delete_from_another_type_is_refused(self, dynamodb_client, del_table, element):
+        key = f"dl-type-{next(iter(element))}"
+        dynamodb_client.put_item(
+            TableName=del_table, Item={"pk": {"S": key}, "l": {"L": [element]}}
+        )
+        with pytest.raises(ClientError) as exc:
+            dynamodb_client.update_item(
+                TableName=del_table,
+                Key={"pk": {"S": key}},
+                UpdateExpression="DELETE l[0] :rm",
+                ExpressionAttributeValues={":rm": {"SS": ["a"]}},
+            )
+        assert exc.value.response["Error"]["Code"] == "ValidationException"
+        assert "incorrect data type" in exc.value.response["Error"]["Message"]
+        got = dynamodb_client.get_item(
+            TableName=del_table, Key={"pk": {"S": key}}, ConsistentRead=True
+        )["Item"]
+        assert got["l"] == {"L": [element]}
+
+    def test_delete_past_the_end_is_a_noop(self, dynamodb_client, del_table):
+        item = self._run(
+            dynamodb_client,
+            del_table,
+            "dl-5",
+            {"l": {"L": [{"SS": ["a"]}]}},
+            "DELETE l[5] :rm",
+            {"SS": ["a"]},
+        )
+        assert item["l"] == {"L": [{"SS": ["a"]}]}
