@@ -5,8 +5,8 @@
 
 use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
-    DescribeTimeToLiveInput, DescribeTimeToLiveOutput, TimeToLiveSpecificationOutput,
-    TimeToLiveStatus, UpdateTimeToLiveInput, UpdateTimeToLiveOutput,
+    DescribeTimeToLiveInput, DescribeTimeToLiveOutput, TimeToLiveDescription,
+    TimeToLiveSpecificationOutput, TimeToLiveStatus, UpdateTimeToLiveInput, UpdateTimeToLiveOutput,
 };
 use extenddb_core::validation::validate_table_name;
 use extenddb_storage::error::StorageError;
@@ -50,8 +50,9 @@ pub async fn handle_describe_time_to_live(
 ///
 /// # Errors
 ///
-/// Returns `ValidationException` if the attribute name is empty, or if TTL
-/// is already in the requested state (idempotency check).
+/// Returns `ValidationException` if the attribute name is empty, if TTL is
+/// enabled on another attribute, or if TTL is already in the requested state
+/// (see [`ttl_update_refusal`]).
 /// Returns `ResourceNotFoundException` if the table does not exist.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_update_time_to_live(
@@ -64,24 +65,18 @@ pub async fn handle_update_time_to_live(
     validate_table_name(&input.table_name, &ctx.limits)?;
     validate_ttl_attribute_name(&input.time_to_live_specification.attribute_name)?;
 
-    // S4: Idempotency check — DynamoDB rejects enabling TTL when already
-    // enabled, and disabling when already disabled.
     let current = ctx
         .storage
         .describe_ttl(&ctx.account_id, &input.table_name)
         .await
         .map_err(storage_to_dynamo)?;
 
-    let already_enabled = current.time_to_live_status == TimeToLiveStatus::Enabled;
-    if input.time_to_live_specification.enabled && already_enabled {
-        return Err(DynamoDbError::ValidationException(
-            "TimeToLive is already enabled".to_owned(),
-        ));
-    }
-    if !input.time_to_live_specification.enabled && !already_enabled {
-        return Err(DynamoDbError::ValidationException(
-            "TimeToLive is already disabled".to_owned(),
-        ));
+    if let Some(refusal) = ttl_update_refusal(
+        &current,
+        input.time_to_live_specification.enabled,
+        &input.time_to_live_specification.attribute_name,
+    ) {
+        return Err(DynamoDbError::ValidationException(refusal.to_owned()));
     }
 
     // Resolve the old attribute before committing the disable. If the catalog
@@ -140,6 +135,36 @@ pub async fn handle_update_time_to_live(
     serialize_output(&output)
 }
 
+/// Why `DynamoDB` refuses an `UpdateTimeToLive` given the table's current TTL,
+/// if it does.
+///
+/// While TTL is enabled on one attribute, a request naming another is refused
+/// whether it enables or disables. Otherwise a disable would turn off expiry
+/// of the enabled attribute it does not name. This check comes before the
+/// same-state check: enabling `b` while `a` is enabled is not "already
+/// enabled" (DynamoDB Local answers the same). Otherwise, a request for the
+/// state the table is already in is refused (S4 idempotency check).
+fn ttl_update_refusal(
+    current: &TimeToLiveDescription,
+    enable: bool,
+    attribute_name: &str,
+) -> Option<&'static str> {
+    let enabled = current.time_to_live_status == TimeToLiveStatus::Enabled;
+    if enabled
+        && current
+            .attribute_name
+            .as_deref()
+            .is_some_and(|a| a != attribute_name)
+    {
+        return Some("TimeToLive is active on a different AttributeName");
+    }
+    match (enable, enabled) {
+        (true, true) => Some("TimeToLive is already enabled"),
+        (false, false) => Some("TimeToLive is already disabled"),
+        _ => None,
+    }
+}
+
 /// Validate a TTL attribute name.
 ///
 /// Real `DynamoDB` allows any UTF-8 (1–255 bytes). However, the TTL attribute
@@ -184,6 +209,43 @@ fn storage_to_dynamo(e: StorageError) -> DynamoDbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ttl(status: TimeToLiveStatus, attribute: Option<&str>) -> TimeToLiveDescription {
+        TimeToLiveDescription {
+            time_to_live_status: status,
+            attribute_name: attribute.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn update_naming_another_attribute_than_the_enabled_one_is_refused() {
+        let on = ttl(TimeToLiveStatus::Enabled, Some("exp"));
+        let other = Some("TimeToLive is active on a different AttributeName");
+        assert_eq!(ttl_update_refusal(&on, false, "other"), other);
+        assert_eq!(ttl_update_refusal(&on, true, "other"), other);
+        assert_eq!(ttl_update_refusal(&on, false, "exp"), None);
+        assert_eq!(
+            ttl_update_refusal(&on, true, "exp"),
+            Some("TimeToLive is already enabled")
+        );
+    }
+
+    #[test]
+    fn update_of_disabled_ttl_compares_no_attribute() {
+        let off = ttl(TimeToLiveStatus::Disabled, None);
+        assert_eq!(ttl_update_refusal(&off, true, "any"), None);
+        assert_eq!(
+            ttl_update_refusal(&off, false, "any"),
+            Some("TimeToLive is already disabled")
+        );
+        // A disabled table that kept its last attribute name.
+        let was = ttl(TimeToLiveStatus::Disabled, Some("exp"));
+        assert_eq!(ttl_update_refusal(&was, true, "other"), None);
+        assert_eq!(
+            ttl_update_refusal(&was, false, "other"),
+            Some("TimeToLive is already disabled")
+        );
+    }
 
     #[test]
     fn valid_ttl_attribute_names() {
