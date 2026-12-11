@@ -7,6 +7,9 @@ use extenddb_core::error::DynamoDbError;
 use extenddb_core::types::{
     ListTagsOfResourceInput, ListTagsOfResourceOutput, TagResourceInput, UntagResourceInput,
 };
+use extenddb_core::validation::tags::{
+    validate_tag_resource, validate_tags, validate_untag_resource,
+};
 use serde_json::Value;
 
 use crate::OperationContext;
@@ -161,7 +164,8 @@ async fn validate_resource_arn(arn: &str, ctx: &OperationContext) -> Result<(), 
 /// # Errors
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
-/// Returns `ValidationException` if the resource ARN is empty.
+/// Returns `ValidationException` if the resource ARN is empty, or a tag breaks
+/// `DynamoDB`'s rules ([`validate_tags`]).
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_tag_resource(
     body: Value,
@@ -174,8 +178,18 @@ pub async fn handle_tag_resource(
             "ResourceArn must not be empty".to_owned(),
         ));
     }
+    // The request's own tags first, as DynamoDB does; the 50-tag limit once
+    // the resource's current tags are known.
+    validate_tag_resource(&input.tags, [])?;
 
     validate_resource_arn(&input.resource_arn, ctx).await?;
+
+    let existing = ctx
+        .storage
+        .list_tags(&input.resource_arn)
+        .await
+        .map_err(sanitize_storage_error)?;
+    validate_tags(&input.tags, existing.iter().map(|t| t.key.as_str()))?;
 
     ctx.storage
         .tag_resource(&input.resource_arn, &input.tags)
@@ -197,7 +211,8 @@ pub async fn handle_tag_resource(
 /// # Errors
 ///
 /// Returns `ResourceNotFoundException` if the resource does not exist.
-/// Returns `ValidationException` if the resource ARN is empty.
+/// Returns `ValidationException` if the resource ARN is empty, or the key list
+/// is empty or holds a key outside 1–128 characters.
 /// Returns `InternalServerError` on storage failures.
 pub async fn handle_untag_resource(
     body: Value,
@@ -211,6 +226,8 @@ pub async fn handle_untag_resource(
             "ResourceArn must not be empty".to_owned(),
         ));
     }
+
+    validate_untag_resource(&input.tag_keys)?;
 
     validate_resource_arn(&input.resource_arn, ctx).await?;
 
