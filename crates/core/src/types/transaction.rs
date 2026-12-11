@@ -15,7 +15,6 @@ use super::{AttributeValue, Item};
 
 /// Input for `TransactGetItems`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactGetItemsInput {
     /// Ordered array of up to 100 `TransactGetItem` objects.
     #[serde(rename = "TransactItems")]
@@ -27,7 +26,6 @@ pub struct TransactGetItemsInput {
 
 /// A single get request within a `TransactGetItems` call.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactGetItem {
     /// The get operation to perform.
     #[serde(rename = "Get")]
@@ -36,7 +34,6 @@ pub struct TransactGetItem {
 
 /// Specifies an item to retrieve in a transaction.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactGet {
     /// Primary key of the item to retrieve.
     #[serde(rename = "Key")]
@@ -79,7 +76,6 @@ pub struct ItemResponse {
 
 /// Input for `TransactWriteItems`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactWriteItemsInput {
     /// Ordered array of up to 100 write operations.
     #[serde(rename = "TransactItems")]
@@ -97,7 +93,6 @@ pub struct TransactWriteItemsInput {
 
 /// A single write operation within a `TransactWriteItems` call.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactWriteItem {
     /// Condition check (no mutation).
     #[serde(rename = "ConditionCheck")]
@@ -115,7 +110,6 @@ pub struct TransactWriteItem {
 
 /// A condition check within a transaction.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactConditionCheck {
     /// Primary key of the item to check.
     #[serde(rename = "Key")]
@@ -147,7 +141,6 @@ pub struct TransactConditionCheck {
 
 /// A put operation within a transaction.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactPut {
     /// The item to write.
     #[serde(rename = "Item")]
@@ -179,7 +172,6 @@ pub struct TransactPut {
 
 /// A delete operation within a transaction.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactDelete {
     /// Primary key of the item to delete.
     #[serde(rename = "Key")]
@@ -211,7 +203,6 @@ pub struct TransactDelete {
 
 /// An update operation within a transaction.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TransactUpdate {
     /// Primary key of the item to update.
     #[serde(rename = "Key")]
@@ -327,6 +318,58 @@ mod tests {
         let json = serde_json::to_value(&resp).unwrap();
         // Real DynamoDB returns {} (no Item key) for missing items.
         assert_eq!(json, serde_json::json!({}));
+    }
+
+    /// Members DynamoDB does not define are ignored at every level, as for every other
+    /// operation: a newer SDK's field must not make a transaction fail to parse.
+    #[test]
+    fn transact_get_items_ignores_unknown_fields() {
+        let input: TransactGetItemsInput = serde_json::from_value(serde_json::json!({
+            "TransactItems": [{
+                "Get": {"TableName": "t", "Key": {"pk": {"S": "a"}}, "Bogus": 1},
+                "Bogus": 1
+            }],
+            "Bogus": 1
+        }))
+        .unwrap();
+        assert_eq!(input.transact_items.len(), 1);
+        assert_eq!(input.transact_items[0].get.table_name, "t");
+    }
+
+    #[test]
+    fn transact_write_items_ignores_unknown_fields() {
+        let input: TransactWriteItemsInput = serde_json::from_value(serde_json::json!({
+            "TransactItems": [
+                {"Put": {"TableName": "t", "Item": {"pk": {"S": "a"}}, "Bogus": 1}, "Bogus": 1},
+                {"Delete": {"TableName": "t", "Key": {"pk": {"S": "b"}}, "Bogus": 1}},
+                {"Update": {"TableName": "t", "Key": {"pk": {"S": "c"}},
+                    "UpdateExpression": "SET x = :v",
+                    "ExpressionAttributeValues": {":v": {"S": "v"}}, "Bogus": 1}},
+                {"ConditionCheck": {"TableName": "t", "Key": {"pk": {"S": "d"}},
+                    "ConditionExpression": "attribute_exists(pk)", "Bogus": 1}}
+            ],
+            "Bogus": 1
+        }))
+        .unwrap();
+        let items = &input.transact_items;
+        assert!(items[0].put.is_some() && items[0].delete.is_none());
+        assert!(items[1].delete.is_some());
+        assert!(items[2].update.is_some());
+        assert!(items[3].condition_check.is_some());
+    }
+
+    /// A member with only unknown fields parses as a member with no action, which the
+    /// handler refuses with `ValidationException` ("exactly one of ...").
+    #[test]
+    fn transact_write_item_with_only_unknown_fields_has_no_action() {
+        let item: TransactWriteItem =
+            serde_json::from_value(serde_json::json!({"Bogus": {"TableName": "t"}})).unwrap();
+        assert!(
+            item.put.is_none()
+                && item.delete.is_none()
+                && item.update.is_none()
+                && item.condition_check.is_none()
+        );
     }
 
     #[test]
