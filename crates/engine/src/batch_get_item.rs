@@ -164,6 +164,9 @@ pub async fn handle_batch_get_item(
 
         let projection = table_projections.get(table_name).and_then(Option::as_ref);
 
+        // Every table asked about gets its entry, even if none of its keys
+        // exists (0 units), as DynamoDB reports it and as `Responses` lists it.
+        per_table_rcu.entry(table_name.clone()).or_default();
         let mut table_items: Vec<Item> = Vec::new();
         for key in &ka.keys {
             validate_batch_key_only(key, &key_info.key_schema, &key_info.attribute_definitions)?;

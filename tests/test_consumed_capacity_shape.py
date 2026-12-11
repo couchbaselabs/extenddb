@@ -83,3 +83,29 @@ def test_batch_write_consumed_capacity_shape(dynamodb_client, table):
         ReturnConsumedCapacity="TOTAL",
     )
     _assert_only_capacity_units(resp["ConsumedCapacity"][0])
+
+
+@pytest.mark.parametrize("consistent", [False, True])
+def test_batch_get_reports_a_table_whose_keys_all_miss(
+    dynamodb_client, create_and_cleanup_table, consistent
+):
+    """Each table asked about has its ConsumedCapacity entry, at 0 units if no key exists.
+
+    ``Responses`` lists such a table (empty); ``ConsumedCapacity`` must too.
+    """
+    hit = create_and_cleanup_table()["TableDescription"]["TableName"]
+    miss = create_and_cleanup_table(f"{hit}-miss")["TableDescription"]["TableName"]
+    dynamodb_client.put_item(TableName=hit, Item={"pk": {"S": "h1"}})
+    resp = dynamodb_client.batch_get_item(
+        RequestItems={
+            hit: {
+                "Keys": [{"pk": {"S": "h1"}}, {"pk": {"S": "absent"}}],
+                "ConsistentRead": consistent,
+            },
+            miss: {"Keys": [{"pk": {"S": "absent"}}], "ConsistentRead": consistent},
+        },
+        ReturnConsumedCapacity="TOTAL",
+    )
+    assert resp["Responses"][miss] == []
+    by_table = {c["TableName"]: c["CapacityUnits"] for c in resp["ConsumedCapacity"]}
+    assert by_table == {hit: 1.0 if consistent else 0.5, miss: 0.0}, resp["ConsumedCapacity"]
