@@ -4,6 +4,7 @@
 //! Engine handlers for `DynamoDB` backup and point-in-time recovery operations.
 
 use extenddb_core::error::DynamoDbError;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{OperationContext, serialize_output};
@@ -215,6 +216,55 @@ pub(crate) async fn handle_describe_continuous_backups(
     serialize_output(&json!({ "ContinuousBackupsDescription": desc }))
 }
 
+/// `PointInTimeRecoverySpecification` as the request gives it.
+#[derive(Deserialize)]
+struct PitrSpecification {
+    #[serde(rename = "PointInTimeRecoveryEnabled")]
+    enabled: Option<bool>,
+    #[serde(rename = "RecoveryPeriodInDays")]
+    recovery_period_in_days: Option<i64>,
+}
+
+/// Read `PointInTimeRecoverySpecification.PointInTimeRecoveryEnabled`.
+///
+/// Both are required: a request without them is refused, never read as
+/// "disable", since that would turn point-in-time recovery off for a request
+/// that did not ask for it. A non-boolean is a `SerializationException`, as
+/// for any other Boolean member. `RecoveryPeriodInDays`, when given, must be
+/// 1–35 (it is not otherwise used).
+fn pitr_enabled_field(body: &Value) -> Result<bool, DynamoDbError> {
+    let null = |at: &str| {
+        DynamoDbError::ValidationException(format!(
+            "1 validation error detected: Value null at '{at}' \
+             failed to satisfy constraint: Member must not be null"
+        ))
+    };
+    let spec = body
+        .get("PointInTimeRecoverySpecification")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| null("pointInTimeRecoverySpecification"))?;
+    let spec: PitrSpecification =
+        serde_json::from_value(spec.clone()).map_err(crate::deserialize_error)?;
+    if let Some(days) = spec.recovery_period_in_days {
+        let bound = if days < 1 {
+            Some("greater than or equal to 1")
+        } else if days > 35 {
+            Some("less than or equal to 35")
+        } else {
+            None
+        };
+        if let Some(bound) = bound {
+            return Err(DynamoDbError::ValidationException(format!(
+                "1 validation error detected: Value '{days}' at \
+                 'pointInTimeRecoverySpecification.recoveryPeriodInDays' failed to satisfy \
+                 constraint: Member must have value {bound}"
+            )));
+        }
+    }
+    spec.enabled
+        .ok_or_else(|| null("pointInTimeRecoverySpecification.pointInTimeRecoveryEnabled"))
+}
+
 /// Handle `UpdateContinuousBackups`.
 pub(crate) async fn handle_update_continuous_backups(
     body: Value,
@@ -231,11 +281,7 @@ pub(crate) async fn handle_update_continuous_backups(
             )
         })?;
 
-    let pitr_enabled = body
-        .get("PointInTimeRecoverySpecification")
-        .and_then(|v| v.get("PointInTimeRecoveryEnabled"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    let pitr_enabled = pitr_enabled_field(&body)?;
 
     let desc = ctx
         .storage
@@ -301,7 +347,7 @@ fn storage_err_to_dynamo(e: extenddb_storage::error::StorageError) -> DynamoDbEr
 
 #[cfg(test)]
 mod tests {
-    use super::{backup_arn_field, storage_err_to_dynamo};
+    use super::{backup_arn_field, pitr_enabled_field, storage_err_to_dynamo};
     use extenddb_core::error::DynamoDbError;
     use extenddb_storage::error::StorageError;
     use serde_json::json;
@@ -389,5 +435,55 @@ mod tests {
         // A shorter account id that is a prefix of the caller's must not pass.
         let body = json!({ "BackupArn": arn("12345678901") });
         assert!(backup_arn_field(&body, ACCOUNT).is_err());
+    }
+    #[test]
+    fn pitr_flag_is_read_only_from_a_boolean() {
+        for (v, want) in [(true, true), (false, false)] {
+            let body = json!({"TableName": "t", "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": v}});
+            assert_eq!(pitr_enabled_field(&body).unwrap(), want);
+        }
+        let body = json!({"TableName": "t", "PointInTimeRecoverySpecification": {
+            "PointInTimeRecoveryEnabled": true, "RecoveryPeriodInDays": 35}});
+        assert!(pitr_enabled_field(&body).unwrap());
+    }
+
+    /// A malformed request used to read as "disable" and turned PITR off.
+    #[test]
+    fn a_malformed_specification_is_refused_not_read_as_disable() {
+        let validation = |body: serde_json::Value, at: &str| match pitr_enabled_field(&body) {
+            Err(DynamoDbError::ValidationException(m)) => {
+                assert!(m.contains(&format!("at '{at}'")), "{m}");
+            }
+            other => panic!("{body}: expected ValidationException, got {other:?}"),
+        };
+        validation(
+            json!({"TableName": "t"}),
+            "pointInTimeRecoverySpecification",
+        );
+        validation(
+            json!({"TableName": "t", "PointInTimeRecoverySpecification": null}),
+            "pointInTimeRecoverySpecification",
+        );
+        validation(
+            json!({"TableName": "t", "PointInTimeRecoverySpecification": {}}),
+            "pointInTimeRecoverySpecification.pointInTimeRecoveryEnabled",
+        );
+        for days in [0, 36] {
+            validation(
+                json!({"TableName": "t", "PointInTimeRecoverySpecification": {
+                    "PointInTimeRecoveryEnabled": true, "RecoveryPeriodInDays": days}}),
+                "pointInTimeRecoverySpecification.recoveryPeriodInDays",
+            );
+        }
+        for v in [json!("yes"), json!(1), json!({}), json!([true])] {
+            let body = json!({"TableName": "t", "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": v}});
+            assert!(
+                matches!(
+                    pitr_enabled_field(&body),
+                    Err(DynamoDbError::SerializationException(_))
+                ),
+                "{body}"
+            );
+        }
     }
 }
