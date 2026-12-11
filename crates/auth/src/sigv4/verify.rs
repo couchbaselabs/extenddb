@@ -108,32 +108,65 @@ pub fn verify_signature(
 
 /// Validate the request timestamp is within ±15 minutes of now.
 ///
-/// Returns `UnrecognizedClientException` if the timestamp is missing or out of range.
+/// Returns `IncompleteSignature` if the timestamp is missing or malformed, and
+/// `InvalidSignatureException` if it is out of range: the type `DynamoDB` returns,
+/// which the AWS SDKs read, together with the response's `Date` header, as clock skew
+/// to correct and retry.
 /// Returns `InternalServerError` if the system clock is misconfigured.
 pub fn validate_timestamp(headers: &HeaderMap) -> Result<(), DynamoDbError> {
     let timestamp = extract_timestamp(headers)?;
 
-    // Parse X-Amz-Date: YYYYMMDDTHHMMSSZ
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())
         .ok_or_else(|| DynamoDbError::InternalServerError("server clock error".to_owned()))?;
 
-    let request_epoch = parse_iso8601_basic(&timestamp).ok_or_else(|| {
+    validate_timestamp_at(&timestamp, now)
+}
+
+/// Check an `X-Amz-Date` value (`YYYYMMDDTHHMMSSZ`) against `now` (Unix seconds).
+fn validate_timestamp_at(timestamp: &str, now: i64) -> Result<(), DynamoDbError> {
+    let request_epoch = parse_iso8601_basic(timestamp).ok_or_else(|| {
         DynamoDbError::IncompleteSignature(
             "Date must be in ISO 8601 basic format (YYYYMMDDTHHMMSSZ)".to_owned(),
         )
     })?;
 
-    let skew = (now - request_epoch).abs();
-    if skew > MAX_CLOCK_SKEW_SECS {
-        return Err(DynamoDbError::UnrecognizedClientException(
-            "Signature expired: the signature is too old or the request date is too far in the future.".to_owned(),
-        ));
+    // DynamoDB's messages, e.g. "Signature expired: 20130301T000000Z is now earlier than
+    // 20130609T094515Z (20130609T100015Z - 15 min.)".
+    if request_epoch < now - MAX_CLOCK_SKEW_SECS {
+        return Err(DynamoDbError::InvalidSignatureException(format!(
+            "Signature expired: {timestamp} is now earlier than {} ({} - 15 min.)",
+            format_iso8601_basic(now - MAX_CLOCK_SKEW_SECS),
+            format_iso8601_basic(now),
+        )));
+    }
+    if request_epoch > now + MAX_CLOCK_SKEW_SECS {
+        return Err(DynamoDbError::InvalidSignatureException(format!(
+            "Signature not yet current: {timestamp} is still later than {} ({} + 15 min.)",
+            format_iso8601_basic(now + MAX_CLOCK_SKEW_SECS),
+            format_iso8601_basic(now),
+        )));
     }
 
     Ok(())
+}
+
+/// Format Unix seconds as ISO 8601 basic format `YYYYMMDDTHHMMSSZ`.
+fn format_iso8601_basic(epoch: i64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(epoch) {
+        Ok(t) => format!(
+            "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+            t.year(),
+            u8::from(t.month()),
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        ),
+        Err(_) => epoch.to_string(),
+    }
 }
 
 /// Extract the timestamp from `X-Amz-Date` header.
@@ -218,6 +251,63 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn format_iso8601_basic_round_trips() {
+        for s in [
+            "20130609T100015Z",
+            "20260415T120000Z",
+            "20240229T235959Z",
+            "19700101T000000Z",
+        ] {
+            assert_eq!(format_iso8601_basic(parse_iso8601_basic(s).unwrap()), s);
+        }
+    }
+
+    /// A timestamp more than 15 minutes old is refused with `InvalidSignatureException`
+    /// and DynamoDB's message, the type the SDKs treat as clock skew.
+    #[test]
+    fn expired_timestamp_is_invalid_signature() {
+        let now = parse_iso8601_basic("20130609T100015Z").unwrap();
+        match validate_timestamp_at("20130301T000000Z", now) {
+            Err(DynamoDbError::InvalidSignatureException(msg)) => assert_eq!(
+                msg,
+                "Signature expired: 20130301T000000Z is now earlier than 20130609T094515Z (20130609T100015Z - 15 min.)"
+            ),
+            other => panic!("Expected InvalidSignatureException, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn future_timestamp_is_invalid_signature() {
+        let now = parse_iso8601_basic("20130609T100015Z").unwrap();
+        match validate_timestamp_at("20130609T101616Z", now) {
+            Err(DynamoDbError::InvalidSignatureException(msg)) => assert_eq!(
+                msg,
+                "Signature not yet current: 20130609T101616Z is still later than 20130609T101515Z (20130609T100015Z + 15 min.)"
+            ),
+            other => panic!("Expected InvalidSignatureException, got: {other:?}"),
+        }
+    }
+
+    /// Exactly 15 minutes either way is still accepted.
+    #[test]
+    fn timestamp_at_window_edges_is_accepted() {
+        let now = parse_iso8601_basic("20130609T100015Z").unwrap();
+        assert!(validate_timestamp_at("20130609T094515Z", now).is_ok());
+        assert!(validate_timestamp_at("20130609T101515Z", now).is_ok());
+        assert!(validate_timestamp_at("20130609T094514Z", now).is_err());
+        assert!(validate_timestamp_at("20130609T101516Z", now).is_err());
+    }
+
+    #[test]
+    fn malformed_timestamp_is_incomplete_signature() {
+        let now = parse_iso8601_basic("20130609T100015Z").unwrap();
+        assert!(matches!(
+            validate_timestamp_at("201", now),
+            Err(DynamoDbError::IncompleteSignature(_))
+        ));
     }
 
     #[test]

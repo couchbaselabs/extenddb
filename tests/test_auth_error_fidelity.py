@@ -16,7 +16,9 @@ REQ-TEST-001, REQ-AUTH-001
 
 from __future__ import annotations
 
+import datetime
 import hashlib
+import hmac
 import json
 import os
 from typing import Any
@@ -241,3 +243,89 @@ class TestSignedPayloadIntegrity:
             TableName=table, Key={"pk": {"S": "intact"}}, ConsistentRead=True
         )
         assert got["Item"]["pk"]["S"] == "intact"
+
+
+class TestRequestDateSkew:
+    """A request dated more than 15 minutes from the server's clock is refused.
+
+    DynamoDB refuses it with ``InvalidSignatureException`` ("Signature expired: ..."
+    or "Signature not yet current: ..."). The type matters: the AWS SDKs read
+    ``InvalidSignatureException`` together with the response's ``Date`` header as
+    clock skew, correct their clock and retry. A request within the window is served.
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup(self, endpoint_url):
+        if endpoint_url and not os.environ.get("EXTENDDB_ADMIN_USER", "").strip():
+            pytest.fail(
+                "MISCONFIGURED: request date tests require auth-enabled extenddb "
+                "(set EXTENDDB_ADMIN_USER to signal builtin auth mode)."
+            )
+        self.endpoint_url = endpoint_url
+
+    def _post_dated(self, skew_seconds: int) -> requests.Response:
+        """ListTables, SigV4-signed as if the client's clock were ``skew_seconds`` off."""
+        access_key = os.environ.get("AWS_ACCESS_KEY_ID", "")
+        secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "")
+        if not (access_key and secret_key):
+            pytest.skip("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are required to sign")
+        region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+        url = self.endpoint_url or f"https://dynamodb.{region}.amazonaws.com/"
+        host = url.split("://", 1)[1].split("/", 1)[0]
+        body = b"{}"
+        when = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+            seconds=skew_seconds
+        )
+        amz_date, day = when.strftime("%Y%m%dT%H%M%SZ"), when.strftime("%Y%m%d")
+        target = "DynamoDB_20120810.ListTables"
+        signed_headers = "content-type;host;x-amz-date;x-amz-target"
+        canonical = (
+            f"POST\n/\n\ncontent-type:application/x-amz-json-1.0\nhost:{host}\n"
+            f"x-amz-date:{amz_date}\nx-amz-target:{target}\n\n{signed_headers}\n"
+            + hashlib.sha256(body).hexdigest()
+        )
+        scope = f"{day}/{region}/dynamodb/aws4_request"
+        to_sign = (
+            f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+            + hashlib.sha256(canonical.encode()).hexdigest()
+        )
+        key = ("AWS4" + secret_key).encode()
+        for part in (day, region, "dynamodb", "aws4_request"):
+            key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+        signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+        headers = {
+            "Content-Type": "application/x-amz-json-1.0",
+            "X-Amz-Date": amz_date,
+            "X-Amz-Target": target,
+            "Authorization": f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}",
+        }
+        token = os.environ.get("AWS_SESSION_TOKEN")
+        if token:
+            headers["X-Amz-Security-Token"] = token
+        return requests.post(url, data=body, headers=headers, verify=self.endpoint_url is None)
+
+    @pytest.mark.parametrize(
+        ("skew_seconds", "prefix"),
+        [
+            (-16 * 60, "Signature expired:"),
+            (-24 * 3600, "Signature expired:"),
+            (16 * 60, "Signature not yet current:"),
+        ],
+        ids=["16-min-slow", "1-day-slow", "16-min-fast"],
+    )
+    def test_skewed_date_is_invalid_signature(self, skew_seconds, prefix):
+        resp = self._post_dated(skew_seconds)
+
+        assert resp.status_code == 400, f"expected 400, got {resp.status_code}: {resp.text}"
+        assert resp.json()["__type"].endswith("InvalidSignatureException"), resp.text
+        assert resp.json()["message"].startswith(prefix), resp.text
+        assert resp.headers.get("Date"), "the SDKs need the server's Date to correct skew"
+
+    @pytest.mark.parametrize(
+        "skew_seconds", [-14 * 60, 14 * 60], ids=["14-min-slow", "14-min-fast"]
+    )
+    def test_date_within_window_is_served(self, skew_seconds):
+        resp = self._post_dated(skew_seconds)
+
+        assert resp.status_code == 200, f"expected 200, got {resp.status_code}: {resp.text}"
