@@ -75,6 +75,23 @@ pub async fn handle_transact_write_items(
         }
     }
 
+    // Every member's table name is checked before any table is looked up, so a
+    // malformed name is a ValidationException, as in DynamoDB, not ResourceNotFound.
+    for twi in &input.transact_items {
+        let table_name = [
+            twi.condition_check.as_ref().map(|c| c.table_name.as_str()),
+            twi.put.as_ref().map(|p| p.table_name.as_str()),
+            twi.delete.as_ref().map(|d| d.table_name.as_str()),
+            twi.update.as_ref().map(|u| u.table_name.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .next();
+        if let Some(table_name) = table_name {
+            extenddb_core::validation::validate_table_name(table_name, &ctx.limits)?;
+        }
+    }
+
     // Resolve table key info, validate inputs, parse expressions, and check
     // for duplicate targets — all in a single pass to avoid redundant
     // `table_key_info` lookups.

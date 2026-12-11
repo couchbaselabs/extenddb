@@ -52,6 +52,12 @@ pub async fn handle_batch_write_item(
         .collect();
     request_limits::check_batch_counts("BatchWriteItem", &counts)?;
 
+    // Every table name's length and characters are checked before any table is looked
+    // up, so a malformed name is a ValidationException, as in DynamoDB, not ResourceNotFound.
+    for table_name in input.request_items.keys() {
+        extenddb_core::validation::validate_table_name(table_name, &ctx.limits)?;
+    }
+
     // Validate: each WriteRequest has exactly one of PutRequest or DeleteRequest
     for reqs in input.request_items.values() {
         for wr in reqs {

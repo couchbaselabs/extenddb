@@ -36,6 +36,10 @@ pub async fn handle_get_item(
 ) -> Result<DispatchResult, DynamoDbError> {
     let input: GetItemInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
+    // The table name's length and characters are checked before the table is looked up,
+    // so a malformed name is a ValidationException, as in DynamoDB, not ResourceNotFound.
+    extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
+
     // Validate the projection (and EAN usage) before the existence
     // check, so a missing table returns ValidationException, not
     // ResourceNotFoundException. Key validation stays after existence.

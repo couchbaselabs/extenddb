@@ -46,6 +46,12 @@ pub async fn handle_batch_get_item(
         .collect();
     request_limits::check_batch_counts("BatchGetItem", &counts)?;
 
+    // Every table name's length and characters are checked before any table is looked
+    // up, so a malformed name is a ValidationException, as in DynamoDB, not ResourceNotFound.
+    for table_name in input.request_items.keys() {
+        extenddb_core::validation::validate_table_name(table_name, &ctx.limits)?;
+    }
+
     // Reject mixing expression and non-expression parameters anywhere in the
     // request. The check is request-wide: ProjectionExpression on one table and
     // AttributesToGet on another is still a mix, matching Amazon DynamoDB.

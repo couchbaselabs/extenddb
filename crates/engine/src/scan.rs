@@ -68,6 +68,10 @@ pub async fn handle_scan(
     )?;
     let input: ScanInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
+    // The table name's length and characters are checked before the table is looked up,
+    // so a malformed name is a ValidationException, as in DynamoDB, not ResourceNotFound.
+    extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
+
     // Validate Filter/Projection expressions before the existence
     // check; index resolution, Segment/Limit/Select and key checks stay after.
 

@@ -54,6 +54,8 @@ pub async fn handle_update_table(
             "TableName must not be empty".to_owned(),
         ));
     }
+    // A malformed name is a ValidationException, as in DynamoDB, not ResourceNotFound.
+    extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
 
     crate::vector_gate::ensure_update_table_supported(
         input.vector_index_updates.as_ref(),

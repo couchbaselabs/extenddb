@@ -71,6 +71,10 @@ pub async fn handle_query(
     )?;
     let input: QueryInput = serde_json::from_value(body).map_err(crate::deserialize_error)?;
 
+    // The table name's length and characters are checked before the table is looked up,
+    // so a malformed name is a ValidationException, as in DynamoDB, not ResourceNotFound.
+    extenddb_core::validation::validate_table_name(&input.table_name, &ctx.limits)?;
+
     // P118: Fetch key_info first so we can use table_id for index lookup.
     let key_info = ctx
         .table_key_info(&input.table_name)
